@@ -1,0 +1,22 @@
+{
+  "name": "subq-studio",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "One console for MuAPI, Replicate and WaveSpeed generations, with a shared D1/R2 data layer.",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "db:create": "wrangler d1 create subq-studio",
+    "db:migrate:local": "wrangler d1 execute subq-studio --local --file=migrations/0001_init.sql",
+    "db:migrate:remote": "wrangler d1 execute subq-studio --remote --file=migrations/0001_init.sql",
+    "r2:create": "wrangler r2 bucket create subq-studio-assets",
+    "build:client": "npm --prefix client run build",
+    "test": "node --test test/*.test.js",
+    "client:install": "npm --prefix client install",
+    "client:dev": "npm --prefix client run dev"
+  },
+  "devDependencies": {
+    "wrangler": "^3.60.0"
+  }
+}

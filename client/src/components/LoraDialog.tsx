@@ -1,0 +1,230 @@
+import { useEffect, useMemo, useState } from 'react'
+import type { Lora, Model, ProviderId, ResolveResult } from '../lib/types'
+import { deleteCustomLora, fetchCustomLoras, fetchLibrary, fetchVerifications, renameCustomLora, resolveLoraUrl, saveCustomLora } from '../lib/api'
+import { insertFormat, normName, providerVerifiedPairs, setCentralVerified, tierFor } from '../lib/lora'
+import { Badge, Button, EmptyState, Field, IconButton, Input, Modal, ProviderBadge, Segmented, Spinner, Textarea, useToast } from '../ui/primitives'
+import Icon from '../ui/Icon'
+import { cn } from '../ui/primitives'
+
+const TIER_UI = {
+  verified: { label: 'Verified', tone: 'pass', icon: 'check' },
+  likely: { label: 'Likely', tone: 'warn', icon: 'dot' },
+  no: { label: 'Unlikely', tone: 'crit', icon: 'x' },
+} as const
+
+export default function LoraDialog({ open, onClose, model, onInsert }: {
+  open: boolean
+  onClose: () => void
+  model: Model | null
+  onInsert: (value: string, entry: Lora) => void
+}) {
+  const { toast } = useToast()
+  const [library, setLibrary] = useState<Lora[]>([])
+  const [loading, setLoading] = useState(false)
+  const [q, setQ] = useState('')
+  const [tab, setTab] = useState<'library' | 'custom' | 'add'>('library')
+  const [nsfw, setNsfw] = useState(false)
+  const [showAll, setShowAll] = useState(false)
+  const [selected, setSelected] = useState<Lora | null>(null)
+
+  // add-from-URL
+  const [url, setUrl] = useState('')
+  const [resolving, setResolving] = useState(false)
+  const [resolved, setResolved] = useState<ResolveResult | null>(null)
+  const [candidate, setCandidate] = useState<number>(0)
+  const [error, setError] = useState<string | null>(null)
+
+  const app: ProviderId = model?.provider || 'muapi'
+
+  async function load() {
+    setLoading(true)
+    try {
+      const [lib, cus, verifs] = await Promise.all([fetchLibrary(), fetchCustomLoras(), fetchVerifications().catch(() => ({ verifications: [] }))])
+      setCentralVerified(providerVerifiedPairs(verifs.verifications as any, app))
+      const merged: Lora[] = [
+        ...(lib.loras || []).map((l) => ({ ...l, custom: false })),
+        ...(cus.loras || []).map((l) => ({ ...l, custom: true })),
+      ]
+      setLibrary(merged)
+    } catch (e) {
+      setError((e as Error).message)
+    } finally {
+      setLoading(false)
+    }
+  }
+  useEffect(() => { if (open) load() }, [open]) // eslint-disable-line react-hooks/exhaustive-deps
+
+  const rows = useMemo(() => {
+    const query = q.trim().toLowerCase()
+    return library
+      .filter((l) => (nsfw ? true : !l.nsfw))
+      .map((l) => ({ l, tier: tierFor(model, l, app) }))
+      .filter(({ l, tier }) => (showAll || tier !== 'no') && (!query || `${l.name} ${l.repo || ''} ${l.base_model || ''}`.toLowerCase().includes(query)))
+      .sort((a, b) => {
+        const rank = (t: string | null) => (t === 'verified' ? 0 : t === 'likely' ? 1 : 2)
+        return rank(a.tier) - rank(b.tier) || a.l.name.localeCompare(b.l.name)
+      })
+  }, [library, q, nsfw, showAll, model, app])
+
+  async function doResolve() {
+    if (!url.trim()) return
+    setResolving(true); setError(null); setResolved(null); setCandidate(0)
+    try {
+      const r = await resolveLoraUrl(url.trim())
+      setResolved(r)
+      if (r.warnings?.length) toast('Resolved with warnings', 'info', r.warnings.join(' · '))
+    } catch (e) {
+      setError((e as Error).message)
+    } finally {
+      setResolving(false)
+    }
+  }
+
+  async function saveResolved() {
+    if (!resolved) return
+    const file = resolved.candidates[candidate]
+    if (!file) return
+    try {
+      const entry = {
+        source: resolved.source, repo: resolved.repo, name: resolved.name, file: file.file,
+        repo_url: resolved.repo_url, file_url: file.file_url, base_model: resolved.base_model,
+        pipeline: resolved.pipeline, triggers: resolved.triggers, formats: resolved.formats,
+        version_note: resolved.version_note || '', nsfw: resolved.nsfw,
+      }
+      const saved = await saveCustomLora(entry as any)
+      toast(saved.deduplicated ? 'Already in your library' : 'LoRA saved', 'success', resolved.name)
+      setResolved(null); setUrl(''); setTab('custom')
+      await load()
+    } catch (e) {
+      setError((e as Error).message)
+    }
+  }
+
+  async function removeCustom(l: Lora) {
+    if (!l.customId) return
+    await deleteCustomLora(l.customId).catch((e) => toast('Delete failed', 'error', e.message))
+    await load()
+  }
+
+  async function rename(l: Lora) {
+    if (!l.customId) return
+    const name = window.prompt('New name', l.name)
+    if (!name || name === l.name) return
+    await renameCustomLora(l.customId, name).catch((e) => toast('Rename failed', 'error', e.message))
+    await load()
+  }
+
+  function insert(l: Lora) {
+    const fmt = insertFormat(app, l)
+    if (!fmt) { toast('Nothing to insert', 'error', 'This LoRA has no usable file URL.'); return }
+    onInsert(fmt.value, l)
+    toast('LoRA inserted', 'success', fmt.note)
+    onClose()
+  }
+
+  return (
+    <Modal open={open} onClose={onClose} title="LoRA library" wide
+      footer={selected ? <>
+        <span className="mr-auto min-w-0 truncate text-micro text-t3">{selected.name}</span>
+        <Button variant="ghost" onClick={() => setSelected(null)}>Back</Button>
+        <Button variant="primary" onClick={() => insert(selected)}><Icon name="plus" size={14} /> Insert into prompt</Button>
+      </> : undefined}>
+      <div className="flex flex-col gap-3">
+        <div className="flex flex-wrap items-center gap-2">
+          <Segmented value={tab} onChange={setTab} options={[
+            { value: 'library', label: 'Library', icon: 'palette' },
+            { value: 'custom', label: 'Mine', icon: 'star' },
+            { value: 'add', label: 'Add from URL', icon: 'link' },
+          ]} />
+          {tab !== 'add' ? (
+            <div className="relative min-w-40 flex-1">
+              <span className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-t3"><Icon name="search" size={14} /></span>
+              <Input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search adapters…" className="h-9 pl-8 text-micro" />
+            </div>
+          ) : null}
+        </div>
+
+        {tab === 'add' ? (
+          <div className="flex flex-col gap-3">
+            <Field label="HuggingFace or CivitAI URL" hint="model page, file URL, or civitai:ID@VERSION">
+              <div className="flex gap-2">
+                <Input value={url} onChange={(e) => setUrl(e.target.value)} placeholder="https://huggingface.co/owner/repo" onKeyDown={(e) => e.key === 'Enter' && doResolve()} />
+                <Button variant="primary" onClick={doResolve} loading={resolving} disabled={!url.trim()}>Resolve</Button>
+              </div>
+            </Field>
+            {error ? <p className="rounded-lg border border-crit/30 bg-crit/10 px-3 py-2 text-micro text-crit">{error}</p> : null}
+            {resolved ? (
+              <div className="flex flex-col gap-3 rounded-xl border border-line bg-s2 p-3">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-fine font-bold text-t1">{resolved.name}</span>
+                  <Badge tone={resolved.source === 'hf' ? 'info' : 'warn'}>{resolved.source}</Badge>
+                  {resolved.base_model ? <Badge tone="neutral">{resolved.base_model}</Badge> : null}
+                  {resolved.nsfw ? <Badge tone="crit">NSFW</Badge> : null}
+                  {resolved.triggers.length ? <Badge tone="accent">trigger: {resolved.triggers[0]}</Badge> : null}
+                </div>
+                <div className="flex flex-col gap-1.5">
+                  {resolved.candidates.map((c, i) => (
+                    <label key={c.file} className={cn('flex cursor-pointer items-center gap-2 rounded-lg border px-2.5 py-2 text-micro', candidate === i ? 'border-accent/50 bg-accent/10' : 'border-line hover:bg-s3')}>
+                      <input type="radio" name="candidate" checked={candidate === i} onChange={() => setCandidate(i)} className="accent-accent" />
+                      <span className="min-w-0 flex-1 truncate font-mono text-t2">{c.file}</span>
+                      {c.recommended ? <Badge tone="pass">recommended</Badge> : null}
+                    </label>
+                  ))}
+                </div>
+                <div className="flex items-center justify-between gap-2">
+                  <a href={resolved.repo_url} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 text-micro text-info hover:underline"><Icon name="external" size={12} /> {resolved.repo_url}</a>
+                  <Button variant="primary" size="sm" onClick={saveResolved}><Icon name="plus" size={13} /> Save to library</Button>
+                </div>
+              </div>
+            ) : null}
+          </div>
+        ) : loading ? (
+          <div className="grid place-items-center py-12"><Spinner /></div>
+        ) : rows.length === 0 ? (
+          <EmptyState icon="palette" title={tab === 'custom' ? 'No custom adapters yet' : 'Library is empty'}>
+            {tab === 'custom' ? 'Add one from a HuggingFace or CivitAI URL.' : 'Seed the central library in D1, or add adapters from URL.'}
+          </EmptyState>
+        ) : (
+          <>
+            <div className="flex flex-wrap items-center gap-3">
+              <label className="flex items-center gap-1.5 text-micro text-t3"><input type="checkbox" checked={nsfw} onChange={(e) => setNsfw(e.target.checked)} className="accent-accent" /> Show NSFW</label>
+              <label className="flex items-center gap-1.5 text-micro text-t3"><input type="checkbox" checked={showAll} onChange={(e) => setShowAll(e.target.checked)} className="accent-accent" /> Show incompatible</label>
+              <span className="ml-auto inline-flex items-center gap-1.5 text-micro text-t3">adapting for <ProviderBadge provider={app} /></span>
+            </div>
+            <div className="flex max-h-[46dvh] flex-col gap-1 overflow-y-auto pr-1">
+              {rows.map(({ l, tier }) => {
+                const t = tier ? TIER_UI[tier] : null
+                return (
+                  <div key={l.id + String(l.customId || '')}
+                    className={cn('flex items-center gap-2 rounded-lg border px-2.5 py-2', selected?.id === l.id ? 'border-accent/50 bg-accent/10' : 'border-line hover:bg-s2')}>
+                    <button className="flex min-w-0 flex-1 items-center gap-2 text-left" onClick={() => setSelected(l)}>
+                      <span className="min-w-0">
+                        <span className="flex items-center gap-1.5">
+                          <span className="truncate text-fine font-semibold text-t1">{l.name}</span>
+                          {l.nsfw ? <Badge tone="crit" className="!px-1 !py-0">NSFW</Badge> : null}
+                          {l.custom ? <Badge tone="accent" className="!px-1 !py-0">custom</Badge> : null}
+                        </span>
+                        <span className="mt-0.5 flex items-center gap-1.5 text-micro text-t3">
+                          <span className="truncate">{l.base_model || 'unstamped'}</span>
+                          {t ? <Badge tone={t.tone} className="shrink-0"><Icon name={t.icon} size={10} /> {t.label}</Badge> : null}
+                        </span>
+                      </span>
+                    </button>
+                    {l.custom ? (
+                      <>
+                        <IconButton icon="text" label="Rename" onClick={() => rename(l)} />
+                        <IconButton icon="trash" label="Delete" onClick={() => removeCustom(l)} className="hover:text-crit" />
+                      </>
+                    ) : null}
+                    <IconButton icon="plus" label="Insert" onClick={() => insert(l)} />
+                  </div>
+                )
+              })}
+            </div>
+          </>
+        )}
+        {error && tab !== 'add' ? <p className="text-micro text-crit">{error}</p> : null}
+      </div>
+    </Modal>
+  )
+}

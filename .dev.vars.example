@@ -1,0 +1,21 @@
+# subq-studio local dev vars (DO NOT COMMIT real values)
+# Copy to .dev.vars and fill in. Deploy with `wrangler secret put <NAME>`.
+
+# ── Generation providers ──
+MUAPI_API_KEY=
+REPLICATE_API_TOKEN=
+WAVESPEED_API_KEY=
+
+# ── Prompt enhancer chain (first provider that answers wins) ──
+EXPLABS_API_KEY=
+OPENROUTER_API_KEY=
+VENICE_API_KEY=
+
+# ── LoRA resolution ──
+HUGGINGFACE_API_KEY=
+CIVITAI_API_KEY=
+
+# ── Optional ──
+JEV_API_KEY=
+# R2_ACCESS_KEY_ID=
+# R2_SECRET_ACCESS_KEY=

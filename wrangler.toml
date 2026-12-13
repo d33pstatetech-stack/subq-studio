@@ -1,0 +1,45 @@
+name = "subq-studio"
+main = "src/index.js"
+compatibility_date = "2025-01-01"
+
+# Built client (client/dist). Rebuild with `npm run build:client` before deploy.
+[assets]
+directory = "client/dist"
+binding = "ASSETS"
+not_found_handling = "single-page-application"
+
+# ── One D1 database for everything: catalog, history, LoRA library, enhancer ──
+[[d1_databases]]
+binding = "DB"
+database_name = "subq-studio"
+# Set after `wrangler d1 create subq-studio`:
+database_id = "00000000-0000-0000-0000-000000000000"
+
+# ── One R2 bucket for generated media, uploads and archived outputs ──
+[[r2_buckets]]
+binding = "MEDIA"
+bucket_name = "subq-studio-assets"
+preview_bucket_name = "subq-studio-assets"
+
+[vars]
+# Rollback switch for Prompt Atlas guide injection ("0" disables).
+GUIDE_INJECTION = "1"
+# Upstream API bases (overridable per environment).
+MUAPI_BASE_URL = "https://api.muapi.ai/api/v1"
+WAVESPEED_BASE_URL = "https://api.wavespeed.ai/api/v3"
+REPLICATE_BASE_URL = "https://api.replicate.com/v1"
+# Canonical origin advertised when rewriting HuggingFace URLs to the /api/hf/file proxy.
+# Leave empty to use the incoming request origin.
+HF_PROXY_BASE_URL = ""
+# Repos the /api/hf/file proxy may serve (comma-separated owner/repo or owner/*).
+# Empty by default: public adapters are fetched by the provider directly.
+HF_PROXY_REPO_ALLOWLIST = ""
+# R2 account id (plain var; the access keys are secrets).
+# R2_ACCOUNT_ID = ""
+
+# Secrets (set with `wrangler secret put <NAME>` or in .dev.vars):
+#   MUAPI_API_KEY, REPLICATE_API_TOKEN, WAVESPEED_API_KEY
+#   OPENROUTER_API_KEY, VENICE_API_KEY, EXPLABS_API_KEY   (prompt enhancer chain)
+#   HUGGINGFACE_API_KEY, CIVITAI_API_KEY                  (LoRA resolution)
+#   JEV_API_KEY                                          (/api/judge)
+#   R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY                (presigned GET URLs)

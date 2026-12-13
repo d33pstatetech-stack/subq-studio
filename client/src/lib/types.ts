@@ -1,0 +1,199 @@
+export type ProviderId = 'muapi' | 'replicate' | 'wavespeed'
+
+export interface ProviderInfo {
+  id: ProviderId
+  label: string
+  secretName: string
+  configured: boolean
+  balance: boolean
+}
+
+export interface Model {
+  provider: ProviderId
+  id: string
+  name: string
+  description?: string
+  category: string
+  family?: string | null
+  group_of?: string | null
+  cost: number
+  cost_currency: string
+  dynamic_pricing: number
+  endpoint: string
+  playground_url?: string | null
+  run_count: number
+  is_official: number
+  version_id?: string | null
+}
+
+export interface ParamSpec {
+  type: string
+  options?: string[]
+  required?: boolean
+  default?: unknown
+  title?: string
+  description?: string
+  format?: string
+  min?: number
+  max?: number
+  step?: number
+  nullable?: boolean
+  items?: { type?: string; $ref?: string }
+  $ref?: string
+}
+
+export interface ParamSchema {
+  params: Record<string, ParamSpec>
+  defaults: Record<string, unknown>
+}
+
+export interface ModelDetail {
+  model: Model
+  paramSchema: ParamSchema
+}
+
+export interface Prediction {
+  status: 'queued' | 'processing' | 'completed' | 'failed' | 'canceled'
+  outputs: string[]
+  error: string
+  provider: ProviderId
+  requestId: string
+}
+
+export interface SubmitResult {
+  requestId: string
+  provider: ProviderId
+  status: string
+  cost: number | null
+  base_price: number | null
+  model: string
+  endpoint: string
+  raw?: unknown
+  error?: string
+  message?: string
+}
+
+export interface Run {
+  id: number
+  source_app: string
+  provider: ProviderId
+  model: string
+  enhancement_id: number | null
+  external_job_id: string
+  status: string
+  input_preview: string
+  loras_json: string
+  output_urls_json: string
+  r2_keys_json: string
+  rating: number | null
+  notes: string
+  cost_hint: string
+  created_at: string
+  updated_at: string
+}
+
+export interface Enhancement {
+  id: number
+  source_app: string
+  kind: string
+  raw_prompt: string
+  enhanced_prompt: string
+  target_provider: string
+  target_model: string
+  llm_provider: string
+  llm_model: string
+  template_version: string
+  created_at: string
+}
+
+export interface Lora {
+  id: string
+  name: string
+  source?: string
+  repo?: string
+  repo_url?: string
+  file?: string
+  file_url?: string
+  base_model?: string
+  pipeline?: string
+  triggers?: string[]
+  instance_prompt?: string
+  nsfw?: boolean
+  custom?: boolean
+  customId?: number
+  formats?: Record<string, string>
+  note?: string
+  group_name?: string
+  suggested_target?: string
+}
+
+export interface ResolveResult {
+  source: 'hf' | 'civitai'
+  repo: string
+  name: string
+  base_model: string
+  pipeline: string
+  triggers: string[]
+  nsfw: boolean
+  private?: boolean
+  candidates: { file: string; file_url: string; recommended: boolean }[]
+  file: string | null
+  file_url: string | null
+  repo_url: string
+  formats: Record<string, string>
+  version_note?: string
+  warnings?: string[]
+}
+
+export interface LlmProvider {
+  provider?: string
+  apiKeyEnv?: string
+  baseUrl: string
+  model: string
+  apiKey: string
+}
+
+export interface LlmConfig {
+  providers: LlmProvider[]
+}
+
+export interface StorageListing {
+  configured: boolean
+  prefix: string
+  recursive: boolean
+  folders: string[]
+  objects: { key: string; size: number; uploaded?: string }[]
+  truncated: boolean
+  cursor: string | null
+}
+
+export interface Balance {
+  provider: string
+  source: string
+  balance?: number | null
+  currency?: string
+  error?: string
+  hint?: string
+  cached?: boolean
+  manual?: { value: number | null; note: string; updated_at: string } | null
+  billingUrl?: string
+  [k: string]: unknown
+}
+
+export interface Overview {
+  providers: { id: ProviderId; label: string; configured: boolean }[]
+  storage: { r2: boolean }
+  stats: { runs?: number; archived?: number; enhancements?: number; loras?: number }
+  links: { id: string; title: string; url: string; kind: string }[]
+}
+
+export interface RunStats {
+  runs: number
+  with_r2: number
+  rated: number
+  avg_rating: number | null
+  enhancements: number
+  by_provider: { provider: string; c: number }[]
+  by_model: { model: string; c: number }[]
+  top_rated_models: { model: string; avg: number; c: number }[]
+}

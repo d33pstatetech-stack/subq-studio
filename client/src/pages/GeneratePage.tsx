@@ -5,8 +5,10 @@ import {
   generate, pollPrediction, saveOutputs, streamEnhance, syncCatalog,
 } from '../lib/api'
 import ModelBrowser from '../components/ModelBrowser'
-import ParamForm, { getParamType } from '../components/ParamForm'
+import ParamForm from '../components/ParamForm'
+import { getParamType } from '../lib/params'
 import LoraDialog from '../components/LoraDialog'
+import UpscaleDialog from '../components/UpscaleDialog'
 import ResultsPane, { type RunState } from '../components/ResultsPane'
 import { Badge, Button, Field, IconButton, Input, ProviderBadge, Segmented, Spinner, Textarea, Tip, useToast } from '../ui/primitives'
 import Icon from '../ui/Icon'
@@ -35,6 +37,7 @@ export default function GeneratePage() {
   const [enhanceMeta, setEnhanceMeta] = useState<string | null>(null)
   const [enhancementId, setEnhancementId] = useState<number | null>(null)
   const [loraOpen, setLoraOpen] = useState(false)
+  const [upscaleFor, setUpscaleFor] = useState<string | null>(null)
   const [pinned, setPinned] = usePersistentState<{ name: string; value: string }[]>('studio.pinnedLoras', [])
   const [run, setRun] = useState<RunState>(EMPTY_RUN)
   const [archived, setArchived] = useState<string[] | null>(null)
@@ -386,8 +389,11 @@ export default function GeneratePage() {
       <aside className="min-h-0 xl:sticky xl:top-0 xl:self-start">
         <ResultsPane run={run} provider={run.submitted?.provider || provider}
           onSave={doSave} onCancel={doCancel} onUseAsInput={useAsInput}
+          onUpscale={(u) => setUpscaleFor(u)}
           archived={archived} />
       </aside>
+
+      <UpscaleDialog open={!!upscaleFor} sourceUrl={upscaleFor} onClose={() => setUpscaleFor(null)} />
 
       <LoraDialog open={loraOpen} onClose={() => setLoraOpen(false)} model={selected}
         onInsert={(value, entry) => {

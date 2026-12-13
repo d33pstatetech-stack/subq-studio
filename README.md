@@ -76,6 +76,24 @@ which provider produced the job.
 R2 (`MEDIA`) holds every generated asset, upload and archived output under
 `<provider>/<yyyymmdd>/<model>-<time>-<job>-<n>.<ext>`.
 
+### Pipeline queue (upscale / enhance chains)
+
+Any output can be chained through upscalers or enhancers:
+
+1. `GET /api/upscalers` lists every model whose schema declares a media input
+   (image/video/audio/mask), ranked so upscale/enhance/restore models surface
+   first, and reports which parameter accepts the asset.
+2. The client queue (`client/src/lib/queue.ts`) is persisted and strictly
+   sequential. Each item is a chain of stages: stage 1 receives the source
+   asset, every later stage receives the previous stage's first output.
+3. Every stage is an ordinary generation, so it lands in History with its
+   prompt, rating and output like any other run. The final output is archived
+   to R2 automatically.
+
+The queue is client-driven because the Worker is request-driven and the poll
+loop already is; a server queue would need a Durable Object or cron trigger.
+Closing the tab pauses the queue and it resumes on the next load.
+
 ## Setup
 
 ```bash
@@ -106,7 +124,7 @@ Secrets (never in `wrangler.toml`): `MUAPI_API_KEY`, `REPLICATE_API_TOKEN`,
 
 ```bash
 npm test                               # worker unit tests
-npm --prefix client test               # SPA render tests (vitest + jsdom)
+npm --prefix client test               # SPA render + queue tests (vitest + jsdom)
 npm --prefix client run typecheck
 scripts/smoke-local.sh                 # end-to-end against local D1/R2
 ```
@@ -117,7 +135,7 @@ Everything is under `/api` and protected by Cloudflare Access in production
 (localhost bypasses in dev). Highlights:
 
 - `GET /api/models?provider=&group=&q=` · `GET /api/models/:provider/:id` · `POST /api/sync`
-- `POST /api/generate` · `GET /api/predictions/:provider/:id` · `POST /api/predictions/:provider/:id/cancel`
+- `GET /api/upscalers` · `POST /api/generate` · `GET /api/predictions/:provider/:id` · `POST /api/predictions/:provider/:id/cancel`
 - `POST /api/outputs/save` · `POST /api/estimate`
 - `POST /api/enhance` (SSE) · `POST /api/optimize` · `GET|PUT /api/llm-config` · `GET /api/guides`
 - `GET /api/history/{runs,enhancements,stats,model-stats}` · `POST /api/history/{rate,link}`

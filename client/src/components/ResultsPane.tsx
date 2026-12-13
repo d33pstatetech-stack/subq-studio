@@ -32,12 +32,13 @@ export function outputMedia(url: string, className = '') {
   return <a href={url} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1.5 text-info underline">Open file <Icon name="external" size={12} /></a>
 }
 
-export default function ResultsPane({ run, provider, onSave, onCancel, onUseAsInput, onRate, archived }: {
+export default function ResultsPane({ run, provider, onSave, onCancel, onUseAsInput, onUpscale, onRate, archived }: {
   run: RunState
   provider: ProviderId
   onSave: () => Promise<void>
   onCancel: () => void
   onUseAsInput: (url: string) => void
+  onUpscale?: (url: string) => void
   onRate?: (rating: number | null) => void
   archived: string[] | null
 }) {
@@ -118,6 +119,11 @@ export default function ResultsPane({ run, provider, onSave, onCancel, onUseAsIn
             <Button size="sm" variant="secondary" disabled={!active} onClick={() => active && onUseAsInput(active)}>
               <Icon name="refresh" size={13} /> Use as input
             </Button>
+            {onUpscale ? (
+              <Button size="sm" variant="secondary" disabled={!active} onClick={() => active && onUpscale(active)}>
+                <Icon name="bolt" size={13} /> Upscale
+              </Button>
+            ) : null}
             <IconButton icon="external" label="Open in new tab" onClick={() => active && window.open(active, '_blank', 'noopener')} />
             <IconButton icon="copy" label="Copy URL" onClick={() => { if (active) { navigator.clipboard?.writeText(active); toast('URL copied') } }} />
             {onRate ? <div className="ml-auto"><Stars value={null} onChange={onRate} /></div> : null}

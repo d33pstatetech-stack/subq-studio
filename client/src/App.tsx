@@ -1,10 +1,12 @@
 import { useEffect, useState } from 'react'
 import type { ProviderInfo } from './lib/types'
 import { fetchProviders } from './lib/api'
-import { ToastProvider } from './ui/primitives'
+import { ToastProvider, useToast } from './ui/primitives'
 import Icon from './ui/Icon'
 import { usePersistentState, useMediaQuery } from './lib/hooks'
 import { cn } from './ui/primitives'
+import { queue } from './lib/queue'
+import QueueDrawer, { QueueButton } from './components/QueueDrawer'
 import GeneratePage from './pages/GeneratePage'
 import HistoryPage from './pages/HistoryPage'
 import LorasPage from './pages/LorasPage'
@@ -23,13 +25,24 @@ const NAV = [
 type PageId = typeof NAV[number]['id']
 
 function Shell() {
+  const { toast } = useToast()
   const [page, setPage] = usePersistentState<PageId>('studio.page', 'generate')
   const [providers, setProviders] = useState<ProviderInfo[]>([])
+  const [queueOpen, setQueueOpen] = useState(false)
   const wide = useMediaQuery('(min-width: 1024px)')
 
   useEffect(() => {
     fetchProviders().then((r) => setProviders(r.providers)).catch(() => {})
   }, [])
+
+  // Resume persisted queue items and surface their outcomes as toasts.
+  useEffect(() => {
+    queue.resume()
+    return queue.onEvent((e) => {
+      if (e.type === 'done') toast('Pipeline finished', 'success', e.item.stages.map((s) => s.modelName).join(' → '))
+      else if (e.type === 'error') toast('Pipeline failed', 'error', e.error)
+    })
+  }, [toast])
 
   const content = {
     generate: <GeneratePage />,
@@ -57,9 +70,10 @@ function Shell() {
         </button>
 
         <div className="ml-auto flex items-center gap-1.5">
+          <QueueButton onClick={() => setQueueOpen(true)} />
           {providers.map((p) => (
             <span key={p.id} title={`${p.label}: ${p.configured ? 'key configured' : p.secretName + ' missing'}`}
-              className={cn('inline-flex items-center gap-1.5 rounded-full border px-2 py-1 text-[11px] font-semibold',
+              className={cn('hidden items-center gap-1.5 rounded-full border px-2 py-1 text-[11px] font-semibold sm:inline-flex',
                 p.configured ? 'border-line bg-s2 text-t2' : 'border-warn/30 bg-warn/10 text-warn')}>
               <span className={cn('size-1.5 rounded-full', p.configured ? 'bg-pass' : 'bg-warn')} />
               {p.label}
@@ -106,6 +120,8 @@ function Shell() {
           ))}
         </nav>
       ) : null}
+
+      <QueueDrawer open={queueOpen} onClose={() => setQueueOpen(false)} />
     </div>
   )
 }

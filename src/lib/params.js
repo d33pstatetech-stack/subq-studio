@@ -82,3 +82,29 @@ export function withPrompt(body, prompt) {
   if (!p) return body;
   return { ...body, prompt: p };
 }
+
+/**
+ * Media inputs a model's schema declares, as [{name, kind}].
+ *
+ * This is the server's capability view (which parameter a pipeline stage can
+ * fill with the previous stage's output), deliberately separate from the
+ * client's widget classification in ParamForm.tsx: one answers "can this model
+ * accept an image?", the other "which control should render it?". They overlap
+ * but neither is a copy of the other.
+ */
+export function mediaInputParams(schema) {
+  const out = [];
+  for (const [name, spec] of Object.entries(schema || {})) {
+    if (!spec || typeof spec !== 'object') continue;
+    if (spec.type === 'boolean' || spec.type === 'number') continue;
+    const n = name.toLowerCase();
+    const isMediaName = /image|mask|video|audio|media|file/.test(n);
+    const isUri = spec.format === 'uri' || spec.type === 'array' || spec.type === 'string';
+    if (!isMediaName || !isUri) continue;
+    // A size/count/seed/flag field is not media even when the name matches.
+    if (/(size|count|seed|flag|scale|strength|steps|duration|fps|width|height)$/.test(n)) continue;
+    const kind = /video/.test(n) ? 'video' : /audio/.test(n) ? 'audio' : /image|mask/.test(n) ? 'image' : 'file';
+    out.push({ name, kind });
+  }
+  return out;
+}

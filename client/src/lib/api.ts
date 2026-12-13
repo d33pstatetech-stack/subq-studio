@@ -68,6 +68,10 @@ export const fetchStats = () => get<RunStats>('/api/history/stats')
 export const fetchModelStats = (provider?: ProviderId) =>
   get<{ model: string; provider: string; runs: number; avg_rating: number | null }[]>('/api/history/model-stats' + (provider ? `?provider=${provider}` : ''))
 
+/* ── pipeline upscalers ── */
+export const fetchUpscalers = (provider?: ProviderId) =>
+  get<{ upscalers: import('./types').UpscalerModel[] }>('/api/upscalers' + (provider ? `?provider=${provider}` : ''))
+
 /* ── enhance ── */
 export async function streamEnhance(
   body: { rawPrompt: string; provider?: ProviderId; modelId: string; params?: Record<string, unknown>; modality?: string },

@@ -34,7 +34,7 @@ has '"id":"replicate"' "$PROV" "provider replicate"
 has '"id":"wavespeed"' "$PROV" "provider wavespeed"
 
 echo "== seed one catalog row =="
-npx wrangler d1 execute subq-studio --local --command "INSERT OR REPLACE INTO models (provider, id, name, category, group_of, cost, endpoint) VALUES ('muapi','smoke-model','Smoke Model','Text to Image','image',0.02,'/api/v1/smoke-model'); INSERT OR REPLACE INTO model_params (provider, model_id, schema_json, defaults_json) VALUES ('muapi','smoke-model','{\"prompt\":{\"type\":\"string\",\"required\":true},\"steps\":{\"type\":\"number\",\"default\":20}}','{\"steps\":20}');" >/dev/null
+npx wrangler d1 execute subq-studio --local --command "INSERT OR REPLACE INTO models (provider, id, name, category, group_of, cost, endpoint) VALUES ('muapi','smoke-model','Smoke Model','Text to Image','image',0.02,'/api/v1/smoke-model'); INSERT OR REPLACE INTO model_params (provider, model_id, schema_json, defaults_json) VALUES ('muapi','smoke-model','{\"prompt\":{\"type\":\"string\",\"required\":true},\"steps\":{\"type\":\"number\",\"default\":20},\"image_url\":{\"type\":\"string\",\"format\":\"uri\"}}','{\"steps\":20}');" >/dev/null
 
 MODELS=$(curl -s "$BASE/api/models")
 has '"total":1' "$MODELS" "catalog lists the seeded model"
@@ -47,6 +47,11 @@ MCODE=$(curl -s -o /dev/null -w '%{http_code}' "$BASE/api/models/muapi/nope")
 echo "== estimate from catalog base price =="
 EST=$(curl -s -X POST -H 'Content-Type: application/json' -d '{"provider":"muapi","modelId":"smoke-model","params":{}}' "$BASE/api/estimate")
 has '0.02' "$EST" "estimate uses catalog price"
+
+echo "== upscaler discovery =="
+UPS=$(curl -s "$BASE/api/upscalers")
+has 'smoke-model' "$UPS" "model with a media input is offered"
+has 'image_url' "$UPS" "its media input is reported"
 
 echo "== storage upload/list/file/range/delete =="
 head -c 2048 /dev/urandom > /tmp/subq-blob.bin

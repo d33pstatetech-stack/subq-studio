@@ -1,73 +1,13 @@
 import { useEffect, useRef, useState } from 'react'
 import type { ParamSchema, ParamSpec, ProviderId } from '../lib/types'
 import { storageFileUrl, storageList, storageResolve, storageUpload } from '../lib/api'
+import { getParamType, isLoraParam, sliderBounds } from '../lib/params'
 import { Badge, Button, Field, IconButton, Input, Modal, Select, Spinner, Textarea, Toggle } from '../ui/primitives'
 import Icon from '../ui/Icon'
 import { cn } from '../ui/primitives'
 import { mediaKind } from '../lib/format'
 
-/* ─────────── param classification (one copy, all providers) ─────────── */
-export type ParamType = 'image' | 'image_array' | 'select' | 'range' | 'number' | 'boolean' | 'string'
-
-export function getParamType(name: string, spec: ParamSpec = {} as ParamSpec): ParamType {
-  if (name === 'image_url' || (name.includes('image') && spec.format === 'uri')) return 'image'
-  if (name === 'images_list' || (name.includes('image') && spec.type === 'array')) return 'image_array'
-  if (name === 'last_image' || name === 'image' || name === 'mask') return 'image'
-  if (/(_image|_images|_mask)$/.test(name) && !/(size|data|seed|count|search|autofix)$/.test(name) && spec.type !== 'boolean' && spec.type !== 'number') {
-    return spec.type === 'array' ? 'image_array' : 'image'
-  }
-  if (spec.options && spec.options.length > 0) return 'select'
-  if (spec.type === 'number' && spec.min !== undefined && spec.max !== undefined) return 'range'
-  if (isScaleParam(name, spec)) return 'range'
-  if (spec.type === 'number') return 'number'
-  if (spec.type === 'boolean') return 'boolean'
-  return 'string'
-}
-
-export function isScaleParam(name: string, spec: ParamSpec = {} as ParamSpec): boolean {
-  const t = String(spec?.type || '').toLowerCase()
-  if (t !== 'number' && t !== 'integer') return false
-  const n = String(name || '').toLowerCase()
-  return /lora|adapter/.test(n) && /scale|strength/.test(n)
-}
-
-export function sliderBounds(name: string, spec: ParamSpec) {
-  const lo = spec.min
-  const hi = spec.max
-  if (lo !== undefined && hi !== undefined && Number(hi) > Number(lo)) return { min: Number(lo), max: Number(hi), step: rangeStep(spec) }
-  if (isScaleParam(name, spec)) return { min: 0, max: 2, step: 0.05 }
-  return null
-}
-
-export function rangeStep(spec: ParamSpec): number {
-  if (spec.step !== undefined && spec.step !== null) return Number(spec.step)
-  const t = String(spec?.type || '').toLowerCase()
-  if (t === 'integer') return 1
-  const lo = Number(spec.min), hi = Number(spec.max)
-  if (!(hi > lo) || !isFinite(hi - lo)) return 1
-  const raw = (hi - lo) / 100
-  const mag = 10 ** Math.floor(Math.log10(raw))
-  const norm = raw / mag
-  return (norm >= 5 ? 5 : norm >= 2 ? 2 : 1) * mag
-}
-
-/** True for an adapter INPUT (weights path), not an adapter STRENGTH. */
-export function isLoraParam(name: string, spec: ParamSpec = {} as ParamSpec): boolean {
-  const n = String(name || '').toLowerCase()
-  const t = String(spec?.type || '').toLowerCase()
-  if (t === 'number' || t === 'integer' || t === 'boolean') return false
-  if (n === 'extra_lora' || n === 'extra_lora_weights' || /(^|_)replicate_weights$/.test(n)) return true
-  if (/lora_weights|_lora_url$/.test(n)) return true
-  if (/scale|strength|weight|multiplier/.test(n)) return false
-  if (/lora|loras|adapter/.test(n)) return true
-  if (t === 'array') {
-    const items = JSON.stringify(spec?.items ?? {})
-    if (/\$ref/i.test(items) && /lora/i.test(items)) return true
-  }
-  return false
-}
-
-const LORA_FIELD = isLoraParam as (n: string, s: ParamSpec) => boolean
+const LORA_FIELD = isLoraParam
 
 /* ─────────── media input: upload → R2 → provider URL, or paste, or pick ─────────── */
 function MediaInput({ value, onChange, provider, multiple, label }: {

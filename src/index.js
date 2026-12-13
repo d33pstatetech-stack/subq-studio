@@ -34,7 +34,7 @@ const PROTECTED_PREFIXES = [
   '/api/generate', '/api/predictions', '/api/outputs', '/api/estimate', '/api/sync',
   '/api/history', '/api/enhance', '/api/optimize', '/api/prompts', '/api/llm-config',
   '/api/guides', '/api/lora', '/api/loras', '/api/storage', '/api/balance', '/api/overview',
-  '/api/judge', '/api/hf', '/api/replicate',
+  '/api/judge', '/api/hf', '/api/replicate', '/api/upscalers',
 ];
 
 const ROUTES = [handleCatalog, handleGeneration, handleHistory, handleEnhance, handleLoras, handleStorage, handleBalances, handleMisc];

@@ -197,3 +197,42 @@ export interface RunStats {
   by_model: { model: string; c: number }[]
   top_rated_models: { model: string; avg: number; c: number }[]
 }
+
+/* ── pipeline queue ── */
+export interface UpscalerModel {
+  provider: ProviderId
+  id: string
+  name: string
+  category: string
+  family?: string | null
+  group_of?: string | null
+  cost: number
+  cost_currency: string
+  run_count: number
+  inputParams: { name: string; kind: string }[]
+}
+
+export interface QueueStage {
+  provider: ProviderId
+  modelId: string
+  modelName: string
+  inputParam: string
+  params: Record<string, unknown>
+}
+
+export type QueueStatus = 'pending' | 'running' | 'done' | 'error' | 'canceled'
+
+export interface QueueItem {
+  id: string
+  sourceUrl: string
+  stages: QueueStage[]
+  status: QueueStatus
+  stageIndex: number
+  stageStatus: 'submitting' | 'polling' | null
+  requestId: string | null
+  outputs: string[]
+  r2Keys: string[]
+  finalUrl: string | null
+  error: string | null
+  createdAt: number
+}

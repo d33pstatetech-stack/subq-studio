@@ -10,6 +10,23 @@
 import { json, intParam, withCors } from '../lib/http.js';
 import { getProvider, PROVIDER_IDS } from '../lib/providers.js';
 import { syncProvider } from '../lib/catalog.js';
+import { mediaInputParams } from '../lib/params.js';
+
+// Names that mean "post-process an existing asset" rather than "generate".
+// Ranked, not filtered: a model called "enhance" with no media input is still
+// dropped, but a plain upscaler that happens to be called "super" is kept.
+const UPSCALE_HINTS = [
+  [/upscal/i, 6], [/super[-_ ]?res/i, 6], [/enhanc/i, 4], [/restor/i, 4],
+  [/sharpen/i, 3], [/\bhd\b|high[-_ ]?res/i, 3], [/interpolat/i, 2], [/\bclean/i, 2],
+];
+function upscaleScore(row, inputParams) {
+  const hay = `${row.id} ${row.name} ${row.category || ''} ${row.family || ''}`;
+  let score = 0;
+  for (const [re, pts] of UPSCALE_HINTS) if (re.test(hay)) score += pts;
+  if (inputParams.some((p) => p.kind === 'image')) score += 2;
+  if (row.group_of === 'image') score += 1;
+  return score;
+}
 
 export async function handleCatalog(request, env, path, url) {
   // ─── GET /api/models ───
@@ -88,6 +105,39 @@ export async function handleCatalog(request, env, path, url) {
         };
       }),
     });
+  }
+
+  // ─── GET /api/upscalers ─── models that can post-process an existing asset.
+  // A model qualifies when its schema declares a media input (image/video/
+  // audio). Ranked so upscale/enhance/restore models surface first. The
+  // client fills that input with the previous stage's output.
+  if (path === '/api/upscalers' && request.method === 'GET') {
+    const provider = url.searchParams.get('provider');
+    const limit = intParam(url.searchParams.get('limit'), 100, 1, 300);
+    const conds = ['m.is_active = 1',
+      `(mp.schema_json LIKE '%"image%' OR mp.schema_json LIKE '%video_url%' OR mp.schema_json LIKE '%audio_url%' OR mp.schema_json LIKE '%mask%')`];
+    const vals = [];
+    if (provider) { conds.push('m.provider = ?'); vals.push(provider); }
+    try {
+      const { results } = await env.DB.prepare(
+        `SELECT m.provider, m.id, m.name, m.category, m.family, m.group_of, m.cost, m.cost_currency, m.run_count, mp.schema_json
+         FROM models m JOIN model_params mp ON mp.provider = m.provider AND mp.model_id = m.id
+         WHERE ${conds.join(' AND ')} LIMIT 2000`
+      ).bind(...vals).all();
+      const rows = [];
+      for (const r of results || []) {
+        let schema = null;
+        try { schema = JSON.parse(r.schema_json || '{}'); } catch { schema = null; }
+        const inputParams = mediaInputParams(schema);
+        if (!inputParams.length) continue;
+        const row = { provider: r.provider, id: r.id, name: r.name, category: r.category, family: r.family, group_of: r.group_of, cost: r.cost, cost_currency: r.cost_currency, run_count: r.run_count, inputParams };
+        rows.push({ ...row, score: upscaleScore(row, inputParams) });
+      }
+      rows.sort((a, b) => b.score - a.score || b.run_count - a.run_count || a.name.localeCompare(b.name));
+      return json({ upscalers: rows.slice(0, limit) });
+    } catch (e) {
+      return json({ error: 'Upscaler lookup failed: ' + (e.message || 'unknown') }, 500);
+    }
   }
 
   // ─── POST /api/sync ───

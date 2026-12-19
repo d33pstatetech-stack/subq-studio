@@ -52,16 +52,23 @@ provider name:
 ```js
 { id, label, secretName, usesCatalog,
   apiKey(env),
-  submit(env, model, body, opts) -> { ok, status, jobId, data, error },
+  buildPayload(model, { params, prompt }, schema)
+    -> { payload, input },        // provider-shaped body + logical input
+  submit(env, model, payload, opts) -> { ok, status, jobId, data, error },
   poll(env, jobId)              -> { ok, status, outputs, error, raw },
   cancel(env, jobId)            -> { ok, status, raw },
   syncCatalog(env)             -> { ok, ... }
 }
 ```
 
-`poll()` always returns the same status vocabulary -- `queued | processing |
-completed | failed | canceled` -- so the client polls one contract regardless of
-which provider produced the job.
+`buildPayload` is the only place that knows a provider's request shape
+(Replicate wraps `{version, input}`; MuAPI/WaveSpeed send the coerced params
+object with the prompt merged in). `poll()` always returns the same status
+vocabulary -- `queued | processing | completed | failed | canceled`
+(`src/lib/status.js`) -- and a terminal answer is a successful poll even when
+the provider reported the failure with a non-2xx HTTP status (MuAPI does), so
+the client always receives the real error text. The client polls one contract
+regardless of which provider produced the job.
 
 ### Data model (one D1 database)
 

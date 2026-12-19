@@ -181,7 +181,7 @@ export default function ParamForm({ schema, params, onChange, provider }: {
     switch (type) {
       case 'select':
         return (
-          <Field key={name} label={label} required={spec.required} hint={spec.description ? undefined : undefined}>
+          <Field key={name} label={label} required={spec.required}>
             <Select value={String(v)} onChange={(e) => onChange(name, e.target.value)}>
               {!spec.required ? <option value="">(default)</option> : null}
               {(spec.options || []).map((o) => <option key={String(o)} value={String(o)}>{String(o)}</option>)}
@@ -201,12 +201,20 @@ export default function ParamForm({ schema, params, onChange, provider }: {
         )
       case 'range': {
         const bounds = sliderBounds(name, spec)
-        if (!bounds) break
-        const num = Number(v === '' ? bounds.min : v)
+        // A range without usable bounds degrades to a number input instead of
+        // falling out of the switch and rendering nothing.
+        if (bounds) {
+          const num = Number(v === '' ? bounds.min : v)
+          return (
+            <Field key={name} label={label} hint={String(num)}>
+              <input type="range" min={bounds.min} max={bounds.max} step={bounds.step} value={num}
+                onChange={(e) => onChange(name, Number(e.target.value))} className="h-2 w-full accent-accent" />
+            </Field>
+          )
+        }
         return (
-          <Field key={name} label={label} hint={String(num)}>
-            <input type="range" min={bounds.min} max={bounds.max} step={bounds.step} value={num}
-              onChange={(e) => onChange(name, Number(e.target.value))} className="h-2 w-full accent-accent" />
+          <Field key={name} label={label} required={spec.required}>
+            <Input type="number" value={String(v)} onChange={(e) => onChange(name, e.target.value)} />
           </Field>
         )
       }

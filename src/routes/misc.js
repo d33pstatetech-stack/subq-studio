@@ -63,9 +63,13 @@ export async function handleMisc(request, env, path, url) {
   if (path === '/api/hf/file' && request.method === 'GET') {
     const repo = String(url.searchParams.get('repo') || '');
     const file = String(url.searchParams.get('file') || '');
+    // Ref defaults to main; the generate route forwards the ref the original
+    // URL named so a pinned revision is never silently swapped.
+    const ref = String(url.searchParams.get('ref') || 'main');
     if (!/^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/.test(repo) || !file) return json({ error: 'repo and file required' }, 400);
+    if (!/^[A-Za-z0-9._-]+$/.test(ref)) return json({ error: 'invalid ref' }, 400);
     if (!hfRepoAllowed(env, repo)) return json({ error: 'repo not allowlisted (HF_PROXY_REPO_ALLOWLIST)' }, 403);
-    const hfUrl = `https://huggingface.co/${repo}/resolve/main/${file}`;
+    const hfUrl = `https://huggingface.co/${repo}/resolve/${ref}/${file}`;
     const headers = { 'User-Agent': HF_UA };
     if (env.HUGGINGFACE_API_KEY) headers.Authorization = `Bearer ${env.HUGGINGFACE_API_KEY}`;
     const hfRes = await fetch(hfUrl, { headers });

@@ -13,7 +13,7 @@
  */
 import { json, readJson, bg, insertRun, updateRun, archiveUrl } from '../lib/http.js';
 import { getProvider } from '../lib/providers.js';
-import { buildApiBody, withPrompt } from '../lib/params.js';
+import { buildApiBody } from '../lib/params.js';
 
 /** Rewrite HF weight URLs to this Worker's proxy for allowlisted repos. */
 function rewriteHfUrls(body, env, request) {
@@ -24,9 +24,13 @@ function rewriteHfUrls(body, env, request) {
     const str = JSON.stringify(body);
     if (!/huggingface\.co\/[^"']*\/resolve\//.test(str)) return body;
     const base = (env.HF_PROXY_BASE_URL || new URL(request.url).origin).replace(/\/$/, '');
+    // The git ref is captured and forwarded: rewriting a /resolve/v1/… URL to
+    // the proxy's main branch would silently fetch the wrong weights.
     const proxied = str.replace(
-      /https?:\/\/huggingface\.co\/([A-Za-z0-9._-]+\/[A-Za-z0-9._-]+)\/resolve\/[^/]+\/([^"?]+)/g,
-      (m, repo, file) => (allowed(repo) ? `${base}/api/hf/file?repo=${encodeURIComponent(repo)}&file=${encodeURIComponent(file)}` : m),
+      /https?:\/\/huggingface\.co\/([A-Za-z0-9._-]+\/[A-Za-z0-9._-]+)\/resolve\/([^/"?#]+)\/([^"?]+)/g,
+      (m, repo, ref, file) => (allowed(repo)
+        ? `${base}/api/hf/file?repo=${encodeURIComponent(repo)}&ref=${encodeURIComponent(ref)}&file=${encodeURIComponent(file)}`
+        : m),
     );
     return proxied === str ? body : JSON.parse(proxied);
   } catch {
@@ -60,32 +64,27 @@ export async function handleGeneration(request, env, path, url, ctx) {
     const model = await modelRow(env, provider.id, modelId);
     if (!model) return json({ error: 'Model not found in catalog' }, 404);
     const schema = await schemaRow(env, provider.id, modelId);
-    let apiBody = withPrompt(buildApiBody(body.params || {}, schema), body.prompt);
-    apiBody = rewriteHfUrls(apiBody, env, request);
+
+    // The adapter owns the payload shape; the route owns policy (rewriting,
+    // history). Both see the same coerced input.
+    const built = provider.buildPayload(model, { params: body.params || {}, prompt: body.prompt }, schema);
+    const payload = rewriteHfUrls(built.payload, env, request);
+    const inputForHistory = rewriteHfUrls(built.input, env, request);
 
     let res;
-    // What actually goes upstream is also what history records.
-    let submittedInput = apiBody;
     try {
-      if (provider.id === 'replicate') {
-        // Replicate takes {version|model, input}; the prompt lives inside input.
-        submittedInput = { ...(body.params || {}), ...(body.prompt ? { prompt: body.prompt } : {}) };
-        const payload = model.version_id ? { version: model.version_id, input: submittedInput } : { input: submittedInput };
-        res = await provider.submit(env, model, payload, { preferWait: !!body.preferWait });
-      } else {
-        res = await provider.submit(env, model, apiBody);
-      }
+      res = await provider.submit(env, model, payload, { preferWait: !!body.preferWait });
     } catch (e) {
       return json({ error: 'Network error', message: e.message }, 502);
     }
     if (!res.ok) {
-      return json({ error: `${provider.label} error (${res.status})`, message: res.error || 'unknown', status: res.status, data: res.data ?? null }, res.status >= 400 ? res.status : 502);
+      return json({ error: `${provider.label} error (${res.status})`, message: res.error || 'unknown', status: res.status, data: res.data ?? null }, res.status >= 400 && res.status < 600 ? res.status : 502);
     }
     const jobId = res.jobId || '';
     if (jobId) {
       const enhancementId = parseInt(body.enhancementId, 10) || null;
       bg(ctx, insertRun(env, {
-        source_app: 'studio', provider: provider.id, model: modelId, input: submittedInput,
+        source_app: 'studio', provider: provider.id, model: modelId, input: inputForHistory,
         enhancement_id: enhancementId, external_job_id: jobId,
         status: (res.data && res.data.status) || 'submitted',
         cost_hint: res.data && res.data.cost != null ? String(res.data.cost) : (model.cost ? JSON.stringify({ base_price_usd: model.cost }) : ''),
@@ -111,10 +110,16 @@ export async function handleGeneration(request, env, path, url, ctx) {
       if (!provider) return json({ error: 'unknown provider' }, 404);
       const id = decodeURIComponent(m[2]);
       const res = await provider.poll(env, id);
-      if (res.status === 'completed' || res.status === 'failed' || res.status === 'canceled') {
+      const terminal = res.status === 'completed' || res.status === 'failed' || res.status === 'canceled';
+      if (terminal) {
         bg(ctx, updateRun(env, provider.id, id, { status: res.status, output_urls: res.outputs || [] }));
       }
-      return json({ status: res.status, outputs: res.outputs || [], error: res.error || '', provider: provider.id, requestId: id, detail: res.raw?.detail || null }, res.ok ? 200 : 502);
+      // A terminal answer is a successful poll even when the provider used a
+      // non-2xx HTTP status to report the failure (MuAPI does): the client
+      // must receive {status:'failed', error} and show the real message, not
+      // a thrown 502.
+      const httpStatus = terminal || res.ok ? 200 : 502;
+      return json({ status: res.status, outputs: res.outputs || [], error: res.error || '', provider: provider.id, requestId: id, detail: res.raw?.detail || null }, httpStatus);
     }
   }
 

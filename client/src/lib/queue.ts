@@ -19,6 +19,10 @@ import type { QueueItem, QueueStage } from './types'
 
 const STORAGE_KEY = 'studio.queue.v1'
 const POLL_MS = 2500
+// A stage that never reaches a terminal state must not poll forever: the
+// single-run path gives up at 15 minutes, so a chained stage gets the same
+// budget plus headroom for archive time.
+const STAGE_TIMEOUT_MS = 16 * 60 * 1000
 
 export type QueueEvent =
   | { type: 'stage-done'; item: QueueItem; stage: number }
@@ -109,6 +113,9 @@ class QueueStore {
   }
 
   retry(id: string) {
+    // Retrying a live item would double-run it; only finished states restart.
+    const item = this.items.find((i) => i.id === id)
+    if (!item || item.status === 'pending' || item.status === 'running') return
     this.canceled.delete(id)
     this.update(id, { status: 'pending', stageIndex: 0, stageStatus: null, requestId: null, error: null, outputs: [], r2Keys: [], finalUrl: null })
     void this.pump()
@@ -155,10 +162,15 @@ class QueueStore {
         if (!submitted.requestId) throw new Error('Provider returned no job id')
         this.current = { itemId: item.id, provider: stage.provider, requestId: submitted.requestId }
         this.update(item.id, { stageStatus: 'polling', requestId: submitted.requestId })
+        const stageStarted = Date.now()
         for (;;) {
           if (this.canceled.has(item.id)) {
             await cancelPrediction(stage.provider, submitted.requestId).catch(() => {})
             throw new Canceled()
+          }
+          if (Date.now() - stageStarted > STAGE_TIMEOUT_MS) {
+            await cancelPrediction(stage.provider, submitted.requestId).catch(() => {})
+            throw new Error(`Stage ${s + 1} timed out after ${Math.round(STAGE_TIMEOUT_MS / 60000)} minutes (job ${submitted.requestId} may still be running server-side)`)
           }
           const pred = await pollPrediction(stage.provider, submitted.requestId)
           if (pred.status === 'completed') {
@@ -183,7 +195,9 @@ class QueueStore {
           r2Keys = saved.saved.map((x) => x.key)
         } catch { /* keep the URL */ }
       }
-      const finalItem: QueueItem = { ...this.items.find((i) => i.id === item.id)!, status: 'done', outputs, r2Keys, finalUrl: currentUrl, stageStatus: null, error: null }
+      const latest = this.items.find((i) => i.id === item.id)
+      if (!latest) return // removed while archiving
+      const finalItem: QueueItem = { ...latest, status: 'done', outputs, r2Keys, finalUrl: currentUrl, stageStatus: null, error: null }
       this.update(item.id, finalItem)
       this.emitEvent({ type: 'done', item: finalItem })
     } catch (e) {

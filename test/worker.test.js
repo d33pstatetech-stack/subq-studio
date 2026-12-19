@@ -1,10 +1,15 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { buildApiBody, normalizeLoraItems, withPrompt } from '../src/lib/params.js';
+import { buildApiBody, normalizeLoraItems, withPrompt, mediaInputParams } from '../src/lib/params.js';
 import { enhancementRejectReason, accumulateDelta, createAccumulator, buildEnhancerSystemPrompt } from '../src/lib/enhancer.js';
 import { resolveGuideKey, isExcludedModel } from '../src/lib/prompt-guides.js';
 import { normName } from '../src/lib/lora.js';
 import { normalizeWavespeedCatalog, replicateInputSchema } from '../src/lib/catalog.js';
+import { parseRange } from '../src/lib/http.js';
+import { muapi } from '../src/lib/providers/muapi.js';
+import { replicate } from '../src/lib/providers/replicate.js';
+import { wavespeed } from '../src/lib/providers/wavespeed.js';
+import { normalizeStatus } from '../src/lib/providers.js';
 
 /* ── params ───────────────────────────────────────────────────────────── */
 
@@ -153,4 +158,74 @@ test('Replicate input schema reads components.schemas.Input', () => {
   assert.equal(params.num_outputs.max, 4);
   assert.equal(params.go_fast.type, 'boolean');
   assert.deepEqual(defaults, { num_outputs: 1, go_fast: true });
+});
+
+/* ── provider payload building ───────────────────────────────────────── */
+
+const SCHEMA = { prompt: { type: 'string', required: true }, steps: { type: 'number', default: 20 }, lora_list: { type: 'array' } };
+
+test('muapi.buildPayload coerces params and merges the prompt', () => {
+  const { payload, input } = muapi.buildPayload({ id: 'm1' }, { params: { steps: '28' }, prompt: 'a cat' }, SCHEMA);
+  assert.deepEqual(payload, { steps: 28, prompt: 'a cat' });
+  assert.equal(input, payload); // history records exactly what was sent
+});
+
+test('wavespeed.buildPayload matches the muapi contract', () => {
+  const { payload } = wavespeed.buildPayload({ id: 'w1' }, { params: { steps: '30' }, prompt: 'p' }, SCHEMA);
+  assert.deepEqual(payload, { steps: 30, prompt: 'p' });
+});
+
+test('replicate.buildPayload wraps coerced input in {version, input}', () => {
+  const model = { id: 'owner/repo', version_id: 'abc123' };
+  const { payload, input } = replicate.buildPayload(model, { params: { steps: '4', go_fast: 'true' }, prompt: 'p' }, { steps: { type: 'number' }, go_fast: { type: 'boolean' } });
+  assert.deepEqual(input, { steps: 4, go_fast: true, prompt: 'p' }); // coerced, not raw strings
+  assert.deepEqual(payload, { version: 'abc123', input });
+});
+
+test('replicate.buildPayload uses the model route when no version is pinned', () => {
+  const { payload } = replicate.buildPayload({ id: 'owner/repo', version_id: null }, { params: {}, prompt: 'p' }, {});
+  assert.deepEqual(payload, { input: { prompt: 'p' } });
+});
+
+/* ── status + range contracts ────────────────────────────────────────── */
+
+test('normalizeStatus maps every provider vocabulary onto one contract', () => {
+  assert.equal(normalizeStatus('succeeded', { fail: ['failed'], done: ['succeeded'] }), 'completed');
+  assert.equal(normalizeStatus('completed'), 'completed');
+  assert.equal(normalizeStatus('success', { fail: [], done: [] }), 'completed');
+  assert.equal(normalizeStatus('cancelled', { fail: ['cancelled'], done: [] }), 'canceled');
+  assert.equal(normalizeStatus('failed'), 'failed');
+  assert.equal(normalizeStatus('starting'), 'queued');
+  assert.equal(normalizeStatus('processing'), 'processing');
+  assert.equal(normalizeStatus('weird-new-state'), 'processing'); // unknown is never terminal
+});
+
+test('parseRange handles full, open and suffix ranges and rejects bad ones', () => {
+  assert.deepEqual(parseRange('bytes=0-99', 1000), { start: 0, end: 99 });
+  assert.deepEqual(parseRange('bytes=500-', 1000), { start: 500, end: 999 });
+  assert.deepEqual(parseRange('bytes=-100', 1000), { start: 900, end: 999 });
+  assert.deepEqual(parseRange('bytes=0-5000', 1000), { start: 0, end: 999 }); // clamped
+  assert.equal(parseRange('bytes=1000-', 1000), 'invalid');
+  assert.equal(parseRange('bytes=-0', 1000), 'invalid');
+  assert.equal(parseRange('bytes=', 1000), null); // malformed → ignored, full body served
+  assert.equal(parseRange(null, 1000), null);
+  assert.equal(parseRange('chunks=0-1', 1000), null);
+});
+
+/* ── media inputs (pipeline capability view) ─────────────────────────── */
+
+test('mediaInputParams finds media inputs and ignores flags and sizes', () => {
+  const params = mediaInputParams({
+    image_url: { type: 'string', format: 'uri' },
+    video_url: { type: 'string', format: 'uri' },
+    audio_url: { type: 'string' },
+    prompt: { type: 'string' },
+    steps: { type: 'number' },
+    hd: { type: 'boolean' },
+    image_size: { type: 'string' },
+  });
+  assert.deepEqual(params.map((p) => p.name), ['image_url', 'video_url', 'audio_url']);
+  assert.equal(params[0].kind, 'image');
+  assert.equal(params[1].kind, 'video');
+  assert.equal(params[2].kind, 'audio');
 });

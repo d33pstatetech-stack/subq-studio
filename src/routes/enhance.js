@@ -15,8 +15,7 @@
 import { json, readJson, intParam } from '../lib/http.js';
 import {
   callLLM, buildEnhancerSystemPrompt, persistEnhancement,
-  getLLMConfig, redactLLMConfig, saveLLMConfig, resolveProviderApiKey,
-  createAccumulator, accumulateDelta, enhancementRejectReason,
+  getLLMConfig, redactLLMConfig, saveLLMConfig,
 } from '../lib/enhancer.js';
 import { getPromptGuide, resolveGuideKey } from '../lib/prompt-guides.js';
 
@@ -78,95 +77,48 @@ export async function handleEnhance(request, env, path, url) {
       });
     }
 
-    // Streaming path: callLLM streams upstream SSE; we forward a normalised
-    // SSE stream and persist the final text when it ends.
-    const cfg = await getLLMConfig(env);
-    let lastErr = null; const tried = [];
-    for (const p of cfg.providers) {
-      const baseUrl = String(p.baseUrl || '').replace(/\/$/, '');
-      const apiKey = resolveProviderApiKey(p, env);
-      if (!apiKey) { lastErr = 'Missing API key'; tried.push(`${p.model} @ ${baseUrl} → Missing API key`); continue; }
-      try {
-        // 15s connect timeout, matching the old per-app behaviour: a dead host
-        // must fail visibly instead of leaving the composer streaming forever.
-        const connectCtrl = new AbortController();
-        const connectTo = setTimeout(() => connectCtrl.abort(), 15000);
-        let upstream;
-        try {
-          upstream = await fetch(`${baseUrl}/chat/completions`, {
-            method: 'POST',
-            signal: connectCtrl.signal,
-            headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}`, ...(origin ? { 'HTTP-Referer': origin } : {}), 'X-Title': 'subq-studio' },
-            body: JSON.stringify({ model: p.model, stream: true, messages: [{ role: 'system', content: systemPrompt }, { role: 'user', content: userPrompt }] }),
-          });
-        } finally {
-          clearTimeout(connectTo);
-        }
-        if (!upstream.ok) {
-          const txt = await upstream.text().catch(() => '');
-          let j = null; try { j = JSON.parse(txt); } catch { j = null; }
-          lastErr = (j && (j.error?.message || j.error)) || txt || `HTTP ${upstream.status}`;
-          tried.push(`${p.model} @ ${baseUrl} → ${String(lastErr).slice(0, 200)}`);
-          continue;
-        }
-        const acc = createAccumulator();
-        let actualModel = p.model;
-        const encoder = new TextEncoder();
-        const decoder = new TextDecoder();
-        const stream = new ReadableStream({
-          async start(controller) {
-            const reader = upstream.body.getReader();
-            let buffer = '';
-            try {
-              for (;;) {
-                const { done, value } = await reader.read();
-                if (done) break;
-                controller.enqueue(value); // forward raw chunk immediately
-                buffer += decoder.decode(value, { stream: true });
-                const lines = buffer.split('\n');
-                buffer = lines.pop() || '';
-                for (const line of lines) {
-                  if (!line.startsWith('data: ')) continue;
-                  const d = line.slice(6).trim();
-                  if (d === '[DONE]' || !d) continue;
-                  try {
-                    const j = JSON.parse(d);
-                    accumulateDelta(acc, j.choices?.[0]?.delta);
-                    if (j.model) actualModel = j.model;
-                  } catch { /* partial */ }
-                }
-              }
-              const reject = enhancementRejectReason(acc.content, rawPrompt);
-              if (acc.content && !reject) {
-                const persisted = await persistEnhancement(env, {
-                  rawPrompt, content: acc.content, model, providerUsed: baseUrl, actualModel,
-                  params: userParams, guideKey: guide && guide.guideKey,
-                });
-                if (persisted.historyId) controller.enqueue(encoder.encode(`data: ${JSON.stringify({ history_id: persisted.historyId })}\n\n`));
-              } else if (reject) {
-                controller.enqueue(encoder.encode(`data: ${JSON.stringify({ history_id: null, refinement_rejected: reject })}\n\n`));
-              }
-              controller.enqueue(encoder.encode('data: [DONE]\n\n'));
-              controller.close();
-            } catch (e) {
-              try { controller.error(e); } catch { /* already closed */ }
-            }
-          },
-        });
-        return new Response(stream, {
-          headers: {
-            'Content-Type': 'text/event-stream; charset=utf-8',
-            'Cache-Control': 'no-cache', Connection: 'keep-alive',
-            'X-Provider-Used': baseUrl, 'X-Model-Used': p.model,
-            'Access-Control-Allow-Origin': '*',
-          },
-        });
-      } catch (e) {
-        lastErr = e.message;
-        tried.push(`${p.model} @ ${baseUrl} → ${e.message}`);
-      }
+    // Streaming path: the same chain walker (callLLM) hands back a consumer
+    // that we drive inside the response stream. Raw upstream chunks are
+    // forwarded untouched, so the client's OpenAI-shaped SSE parsing is
+    // unchanged; the accumulated answer is persisted when the stream ends.
+    const r = await callLLM(env, { systemPrompt, userPrompt, stream: true, origin });
+    if (!r.ok || typeof r.consume !== 'function') {
+      return json({ error: 'All LLM providers failed', message: r.error, providersTried: r.tried || [], modelId: model.id }, 502);
     }
-    return json({ error: 'All LLM providers failed', message: String(lastErr || 'unknown'), providersTried: tried, modelId: model.id }, 502);
+    const encoder = new TextEncoder();
+    const stream = new ReadableStream({
+      async start(controller) {
+        let final = { content: '', actualModel: r.actualModel || r.modelUsed };
+        try {
+          final = await r.consume((chunk) => { try { controller.enqueue(chunk); } catch { /* client gone */ } });
+        } catch (e) {
+          try { controller.error(e); } catch { /* already closed */ }
+          return;
+        }
+        try {
+          const persisted = final.content
+            ? await persistEnhancement(env, {
+              rawPrompt, content: final.content, model, providerUsed: r.providerUsed, actualModel: final.actualModel,
+              params: userParams, guideKey: guide && guide.guideKey,
+            })
+            : { historyId: null, rejected: 'empty' };
+          if (persisted.historyId) controller.enqueue(encoder.encode(`data: ${JSON.stringify({ history_id: persisted.historyId })}\n\n`));
+          else if (persisted.rejected) controller.enqueue(encoder.encode(`data: ${JSON.stringify({ history_id: null, refinement_rejected: persisted.rejected })}\n\n`));
+          controller.enqueue(encoder.encode('data: [DONE]\n\n'));
+          controller.close();
+        } catch (e) {
+          try { controller.error(e); } catch { /* already closed */ }
+        }
+      },
+    });
+    return new Response(stream, {
+      headers: {
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-cache', Connection: 'keep-alive',
+        'X-Provider-Used': r.providerUsed, 'X-Model-Used': r.modelUsed,
+        'Access-Control-Allow-Origin': '*',
+      },
+    });
   }
 
   // ─── GET /api/prompts ───

@@ -8,7 +8,8 @@
  * Errors nest, e.g. detail = { error: { code, message } }. They are flattened
  * here once instead of in every route.
  */
-import { normalizeStatus } from '../providers.js';
+import { normalizeStatus } from '../status.js';
+import { buildApiBody, withPrompt } from '../params.js';
 
 const BASE = 'https://api.muapi.ai/api/v1';
 const OPENAPI_URL = 'https://api.muapi.ai/openapi.json';
@@ -64,6 +65,12 @@ export const muapi = {
   base: BASE,
 
   apiKey(env) { return env.MUAPI_API_KEY || ''; },
+
+  /** Params object with the prompt merged in, coerced against the schema. */
+  buildPayload(model, { params, prompt }, schema) {
+    const body = withPrompt(buildApiBody(params || {}, schema), prompt);
+    return { payload: body, input: body };
+  },
 
   async submit(env, model, body) {
     const key = this.apiKey(env);

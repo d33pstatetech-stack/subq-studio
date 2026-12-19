@@ -23,7 +23,14 @@
  * @property {string} secretName             Worker secret holding the API key
  * @property {boolean} usesCatalog          whether models live in our D1 catalog
  * @property {(env) => string} apiKey
- * @property {(env, model, body) => Promise<{ok, status, jobId?, data, error?}>} submit
+ * @property {(model, {params, prompt}, schema) => {payload: object, input: object}} buildPayload
+ *           Turns user params + prompt into the upstream request body AND the
+ *           model-input object history records. `payload` is provider-shaped
+ *           (Replicate wraps input in {version|model, input}); `input` is the
+ *           logical input after schema coercion, so history rows are
+ *           comparable across providers. Routes never branch on provider
+ *           names — payload shape lives here and nowhere else.
+ * @property {(env, model, payload, opts) => Promise<{ok, status, jobId?, data, error?}>} submit
  * @property {(env, jobId) => Promise<{ok, status, outputs, error, raw}>} poll
  * @property {(env, jobId) => Promise<{ok, status, raw}>} cancel
  * @property {(env) => Promise<{ok, models, error?}>} syncCatalog
@@ -33,6 +40,10 @@ import { muapi } from './providers/muapi.js';
 import { replicate } from './providers/replicate.js';
 import { wavespeed } from './providers/wavespeed.js';
 
+// The status contract lives in status.js so the adapters can import it
+// without a cycle through this registry. Re-exported for convenience.
+export { normalizeStatus, isTerminal, TERMINAL } from './status.js';
+
 export const PROVIDERS = { muapi, replicate, wavespeed };
 
 export const PROVIDER_IDS = Object.keys(PROVIDERS);
@@ -40,23 +51,4 @@ export const PROVIDER_IDS = Object.keys(PROVIDERS);
 /** Resolve ?provider= or a path segment; returns null for unknown names. */
 export function getProvider(name) {
   return PROVIDERS[String(name || '').toLowerCase()] || null;
-}
-
-/**
- * Every provider normalises its terminal states to exactly these strings, so
- * the client polls one contract:
- *   queued | processing | completed | failed | canceled
- */
-export const TERMINAL = new Set(['completed', 'failed', 'canceled']);
-
-/** Normalise a provider's own status vocabulary onto the shared contract. */
-export function normalizeStatus(raw, { fail = [], done = [] } = {}) {
-  const s = String(raw || '').toLowerCase();
-  if (done.includes(s)) return 'completed';
-  if (fail.includes(s)) return s === 'canceled' || s === 'cancelled' ? 'canceled' : 'failed';
-  if (s === 'completed' || s === 'succeeded' || s === 'success') return 'completed';
-  if (s === 'failed' || s === 'error') return 'failed';
-  if (s === 'canceled' || s === 'cancelled') return 'canceled';
-  if (s === 'queued' || s === 'starting' || s === 'created' || s === 'pending') return 'queued';
-  return 'processing';
 }

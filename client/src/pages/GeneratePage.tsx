@@ -1,22 +1,21 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import type { Model, ModelDetail, ProviderId, ProviderInfo } from '../lib/types'
+import type { Model, ModelDetail, ProviderId, ProviderInfo, Run } from '../lib/types'
 import {
-  cancelPrediction, estimate, fetchModel, fetchModels, fetchProviders, fetchRuns,
-  generate, pollPrediction, saveOutputs, streamEnhance, syncCatalog,
+  estimate, fetchModel, fetchModels, fetchProviders, fetchRuns,
+  rateRunByJob, saveOutputs, storageFileUrl, streamEnhance, syncCatalog,
 } from '../lib/api'
 import ModelBrowser from '../components/ModelBrowser'
 import ParamForm from '../components/ParamForm'
-import { getParamType } from '../lib/params'
+import { applyLoraValue, getParamType, loraParamOf } from '../lib/params'
 import LoraDialog from '../components/LoraDialog'
 import UpscaleDialog from '../components/UpscaleDialog'
-import ResultsPane, { type RunState } from '../components/ResultsPane'
+import ResultsPane from '../components/ResultsPane'
+import { useGeneration } from '../hooks/useGeneration'
 import { Badge, Button, Field, IconButton, Input, ProviderBadge, Segmented, Spinner, Textarea, Tip, useToast } from '../ui/primitives'
 import Icon from '../ui/Icon'
 import { useDebounced, useHotkey, usePersistentState } from '../lib/hooks'
 import { fmtBytes, fmtMoney } from '../lib/format'
 import { cn } from '../ui/primitives'
-
-const EMPTY_RUN: RunState = { phase: 'idle', submitted: null, prediction: null, startedAt: null, error: null, elapsedMs: null }
 
 export default function GeneratePage() {
   const { toast } = useToast()
@@ -39,13 +38,14 @@ export default function GeneratePage() {
   const [loraOpen, setLoraOpen] = useState(false)
   const [upscaleFor, setUpscaleFor] = useState<string | null>(null)
   const [pinned, setPinned] = usePersistentState<{ name: string; value: string }[]>('studio.pinnedLoras', [])
-  const [run, setRun] = useState<RunState>(EMPTY_RUN)
+  const { state: run, submit: submitGeneration, cancel: cancelGeneration } = useGeneration({
+    onError: (m) => toast('Generation failed', 'error', m),
+  })
   const [archived, setArchived] = useState<string[] | null>(null)
   const [quote, setQuote] = useState<{ key: string; cost: number; source?: string } | null>(null)
   const [showPayload, setShowPayload] = useState(false)
-  const [recent, setRecent] = useState<{ id: number; model: string; provider: string; output_urls_json: string }[]>([])
+  const [recent, setRecent] = useState<Pick<Run, 'id' | 'model' | 'provider' | 'output_urls_json' | 'r2_keys_json'>[]>([])
   const abortRef = useRef<AbortController | null>(null)
-  const pollRef = useRef<number | null>(null)
 
   const provider: ProviderId = selected?.provider || 'muapi'
 
@@ -65,10 +65,18 @@ export default function GeneratePage() {
   /* ── recent outputs for quick reuse ── */
   const loadRecent = useCallback(() => {
     fetchRuns({ limit: '12', with_outputs: '1' })
-      .then((r) => setRecent(r.runs as any))
+      .then((r) => setRecent(r.runs))
       .catch(() => {})
   }, [])
   useEffect(() => { if (run.phase === 'done') loadRecent() }, [run.phase, loadRecent])
+  // Announce completion once per run, not on every state change.
+  const lastAnnounced = useRef<string | null>(null)
+  useEffect(() => {
+    if (run.phase === 'done' && run.submitted && lastAnnounced.current !== run.submitted.requestId) {
+      lastAnnounced.current = run.submitted.requestId
+      toast('Generation complete', 'success', `${run.prediction?.outputs.length ?? 0} output${run.prediction?.outputs.length === 1 ? '' : 's'}`)
+    }
+  }, [run.phase, run.submitted, run.prediction, toast])
 
   /* ── select model ── */
   const selectModel = useCallback(async (m: Model) => {
@@ -100,40 +108,6 @@ export default function GeneratePage() {
   /* ── hotkey: focus search ── */
   useHotkey({ key: 'k', meta: true }, () => document.querySelector<HTMLInputElement>('input[aria-label="Search models"]')?.focus())
 
-  /* ── poll loop ── */
-  const stopPolling = useCallback(() => {
-    if (pollRef.current) { clearInterval(pollRef.current); pollRef.current = null }
-  }, [])
-  useEffect(() => stopPolling, [stopPolling])
-
-  const onPollTick = useCallback(async () => {
-    setRun((r) => {
-      if (!r.submitted || r.phase !== 'polling') return r
-      const { requestId, provider: p } = r.submitted
-      pollPrediction(p, requestId).then((pred) => {
-        if (pred.status === 'completed' || pred.status === 'failed' || pred.status === 'canceled') {
-          stopPolling()
-          setRun((cur) => ({
-            ...cur, prediction: pred,
-            phase: pred.status === 'completed' ? 'done' : 'error',
-            error: pred.status === 'failed' ? pred.error || 'Generation failed' : null,
-            elapsedMs: cur.startedAt ? Date.now() - cur.startedAt : null,
-          }))
-          if (pred.status === 'completed') toast('Generation complete', 'success', `${pred.outputs.length} output${pred.outputs.length === 1 ? '' : 's'}`)
-        } else {
-          setRun((cur) => ({ ...cur, prediction: pred }))
-        }
-      }).catch(() => { /* transient; keep polling */ })
-      return r
-    })
-  }, [stopPolling, toast])
-
-  useEffect(() => {
-    if (run.phase !== 'polling') return
-    pollRef.current = window.setInterval(onPollTick, 2500) as unknown as number
-    return stopPolling
-  }, [run.phase, onPollTick, stopPolling])
-
   /* ── cost estimate (debounced) ── */
   const debouncedParams = useDebounced(JSON.stringify(params), 400)
   useEffect(() => {
@@ -155,7 +129,7 @@ export default function GeneratePage() {
     try {
       const results = await syncCatalog()
       const summary = results?.results
-        ? results.results.map((r: any) => `${r.provider}: ${r.body?.total ?? r.body?.error ?? '?'}`).join(' · ')
+        ? results.results.map((r: any) => `${r.provider}: ${r.body?.total ?? r.body?.error ?? '?'}${r.body?.budget_exhausted ? ' (partial — run sync again)' : ''}`).join(' · ')
         : `${results.total ?? '?'} models`
       toast('Catalog synced', 'success', summary)
       loadModels()
@@ -195,28 +169,11 @@ export default function GeneratePage() {
   async function doGenerate() {
     if (!selected) { toast('Pick a model first', 'error'); return }
     if (!prompt.trim()) { toast('Write a prompt first', 'error'); return }
-    stopPolling()
     setArchived(null)
-    setRun({ ...EMPTY_RUN, phase: 'submitting', startedAt: Date.now() })
-    try {
-      const res = await generate({ provider: selected.provider, modelId: selected.id, params, prompt, enhancementId })
-      setRun({ phase: 'polling', submitted: res, prediction: null, startedAt: Date.now(), error: null, elapsedMs: null })
-    } catch (e) {
-      setRun({ ...EMPTY_RUN, phase: 'error', error: (e as Error).message, startedAt: Date.now() })
-      toast('Generation failed', 'error', (e as Error).message)
-    }
+    await submitGeneration({ provider: selected.provider, modelId: selected.id, params, prompt, enhancementId })
   }
 
-  async function doCancel() {
-    if (!run.submitted) return
-    stopPolling()
-    try {
-      await cancelPrediction(run.submitted.provider, run.submitted.requestId)
-      setRun((r) => ({ ...r, phase: 'error', error: 'Canceled by you' }))
-    } catch (e) {
-      toast('Cancel failed', 'error', (e as Error).message)
-    }
-  }
+  const doCancel = cancelGeneration
 
   async function doSave() {
     const outputs = run.prediction?.outputs || []
@@ -241,6 +198,35 @@ export default function GeneratePage() {
       navigator.clipboard?.writeText(url)
       toast('URL copied', 'info', 'This model has no image input, so the URL is on your clipboard.')
     }
+  }
+
+  /**
+   * Attach a LoRA to the selected model. The value must land in the model's
+   * adapter parameter (lora_list / extra_lora / lora_weights…): providers
+   * ignore a weights URL pasted into the prompt, so that would silently do
+   * nothing. Models without an adapter parameter are refused with a reason.
+   */
+  function insertLora(value: string, entry: { name: string }) {
+    if (!detail) { toast('Pick a model first', 'error'); return }
+    const lp = loraParamOf(detail.paramSchema)
+    if (!lp) {
+      toast('This model has no LoRA input', 'error', `${selected?.name} declares no adapter parameter, so a LoRA cannot be attached.`)
+      return
+    }
+    setParams((p) => applyLoraValue(p, lp, value))
+    setPinned((xs) => (xs.some((x) => x.value === value) ? xs : [...xs, { name: entry.name, value }]))
+    toast('LoRA attached', 'success', `${entry.name} → ${lp}`)
+  }
+
+  /** Removing a pinned LoRA keeps params in sync for the simple cases. */
+  function removePinned(name: string) {
+    const remaining = pinned.filter((x) => x.name !== name)
+    setPinned(remaining)
+    const lp = detail ? loraParamOf(detail.paramSchema) : null
+    if (!lp) return
+    if (remaining.length === 0) setParams((p) => ({ ...p, [lp]: '' }))
+    else if (remaining.length === 1) setParams((p) => ({ ...p, [lp]: remaining[0].value }))
+    // More than one remains: edit the field directly in Parameters.
   }
 
   const missingRequired = useMemo(() => {
@@ -313,7 +299,7 @@ export default function GeneratePage() {
                 {pinned.length ? pinned.map((l) => (
                   <span key={l.name} className="inline-flex items-center gap-1 rounded-md border border-accent/30 bg-accent/10 px-1.5 py-0.5 text-micro text-accent-soft">
                     <Icon name="palette" size={10} /> {l.name.slice(0, 30)}
-                    <button onClick={() => setPinned((xs) => xs.filter((x) => x.name !== l.name))} aria-label={`Remove ${l.name}`}><Icon name="x" size={10} /></button>
+                    <button onClick={() => removePinned(l.name)} aria-label={`Remove ${l.name}`}><Icon name="x" size={10} /></button>
                   </span>
                 )) : null}
                 <span className="ml-auto text-micro text-t3">{prompt.length} chars</span>
@@ -334,19 +320,25 @@ export default function GeneratePage() {
                 </div>
               ) : null}
 
-              {/* templates from recent high-rated runs */}
+              {/* recent outputs; archived R2 copies are preferred because
+                  provider CDN URLs (Replicate's expire within an hour) die */}
               {recent.length ? (
                 <div className="flex flex-col gap-1.5">
                   <p className="text-micro font-semibold text-t3">Recent outputs</p>
                   <div className="flex gap-2 overflow-x-auto pb-1">
                     {recent.slice(0, 10).map((r) => {
                       let first = ''
-                      try { first = JSON.parse(r.output_urls_json || '[]')[0] || '' } catch { /* keep */ }
+                      let kind: 'image' | 'other' = 'other'
+                      try {
+                        const r2 = JSON.parse(r.r2_keys_json || '[]')[0] as string | undefined
+                        first = (r2 && storageFileUrl(r2)) || (JSON.parse(r.output_urls_json || '[]')[0] as string | undefined) || ''
+                        kind = /\.(png|jpe?g|webp|gif)(\?|$)/i.test(first.split('?')[0]) ? 'image' : 'other'
+                      } catch { /* skip malformed rows */ }
                       if (!first) return null
                       return (
                         <button key={r.id} onClick={() => useAsInput(first)} title={r.model}
                           className="relative size-14 shrink-0 overflow-hidden rounded-lg border border-line hover:border-accent/50">
-                          {/\.(png|jpe?g|webp|gif)/i.test(first) ? <img src={first} alt="" loading="lazy" className="size-full object-cover" /> : <span className="grid size-full place-items-center text-t3"><Icon name="video" size={14} /></span>}
+                          {kind === 'image' ? <img src={first} alt="" loading="lazy" className="size-full object-cover" /> : <span className="grid size-full place-items-center text-t3"><Icon name="video" size={14} /></span>}
                         </button>
                       )
                     })}
@@ -390,16 +382,22 @@ export default function GeneratePage() {
         <ResultsPane run={run} provider={run.submitted?.provider || provider}
           onSave={doSave} onCancel={doCancel} onUseAsInput={useAsInput}
           onUpscale={(u) => setUpscaleFor(u)}
+          onRate={async (rating) => {
+            if (!run.submitted) return
+            try {
+              await rateRunByJob(run.submitted.provider, run.submitted.requestId, rating)
+              toast('Rating saved', 'success', rating ? `${rating}★` : 'cleared')
+            } catch (e) {
+              toast('Rating failed', 'error', (e as Error).message)
+            }
+          }}
           archived={archived} />
       </aside>
 
       <UpscaleDialog open={!!upscaleFor} sourceUrl={upscaleFor} onClose={() => setUpscaleFor(null)} />
 
       <LoraDialog open={loraOpen} onClose={() => setLoraOpen(false)} model={selected}
-        onInsert={(value, entry) => {
-          setPinned((xs) => xs.some((x) => x.name === entry.name) ? xs : [...xs, { name: entry.name, value }])
-          setPrompt((p) => `${p}${p ? '\n' : ''}${value}`)
-        }} />
+        onInsert={insertLora} />
     </div>
   )
 }

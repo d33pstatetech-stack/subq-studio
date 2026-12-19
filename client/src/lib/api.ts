@@ -61,6 +61,8 @@ export const fetchRuns = (q: Record<string, string> = {}) =>
   get<{ runs: Run[]; total: number }>('/api/history/runs?' + new URLSearchParams(q))
 export const deleteRun = (id: number) => del<{ ok: boolean; r2Deleted: number; r2Errors: string[] }>(`/api/history/runs/${id}`)
 export const rateRun = (id: number, rating: number | null) => post<{ ok: boolean }>('/api/history/rate', { id, rating })
+export const rateRunByJob = (provider: string, externalJobId: string, rating: number | null) =>
+  post<{ ok: boolean }>('/api/history/rate', { provider, external_job_id: externalJobId, rating })
 export const noteRun = (id: number, notes: string) => patch<{ ok: boolean }>(`/api/history/runs/${id}`, { notes })
 export const fetchEnhancements = (q: Record<string, string> = {}) =>
   get<{ enhancements: Enhancement[]; total: number }>('/api/history/enhancements?' + new URLSearchParams(q))

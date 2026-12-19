@@ -44,7 +44,7 @@ export default {
     const url = new URL(request.url);
     const path = url.pathname;
 
-    if (request.method === 'OPTIONS') return new Response(null, { headers: withCors(new Response(null)).headers });
+    if (request.method === 'OPTIONS') return withCors(new Response(null));
 
     if (path.startsWith('/api/')) {
       if (PROTECTED_PREFIXES.some((p) => path.startsWith(p)) && !isAccessAuthenticated(request)) {

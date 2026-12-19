@@ -1,18 +1,12 @@
 import { useEffect, useMemo, useState } from 'react'
-import type { Prediction, ProviderId, SubmitResult } from '../lib/types'
+import type { ProviderId } from '../lib/types'
 import { Badge, Button, EmptyState, IconButton, Progress, Spinner, Stars, useToast } from '../ui/primitives'
 import Icon from '../ui/Icon'
 import { cn } from '../ui/primitives'
 import { fmtDuration, mediaKind } from '../lib/format'
+import type { RunState } from '../hooks/useGeneration'
 
-export interface RunState {
-  phase: 'idle' | 'submitting' | 'polling' | 'done' | 'error'
-  submitted: SubmitResult | null
-  prediction: Prediction | null
-  startedAt: number | null
-  error: string | null
-  elapsedMs: number | null
-}
+export type { RunState }
 
 export function useElapsed(startedAt: number | null, active: boolean): number {
   const [now, setNow] = useState(Date.now())

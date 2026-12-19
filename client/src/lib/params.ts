@@ -94,3 +94,35 @@ export function pickInputParam(schema: ParamSchema, sourceUrl: string): string |
   }
   return best && best.score > 0 ? best.name : null
 }
+
+/* ── LoRA attachment ──
+   A LoRA must land in the model's adapter parameter (lora_list, extra_lora,
+   lora_weights…), never in the prompt text: providers ignore a HuggingFace
+   URL inside a prompt, so appending it there silently does nothing. */
+
+/** The model's adapter-weights parameter, or null when it has none. */
+export function loraParamOf(schema: ParamSchema): string | null {
+  for (const [name, spec] of Object.entries(schema.params || {})) {
+    if (isLoraParam(name, spec)) return name
+  }
+  return null
+}
+
+/**
+ * Set or append a LoRA value in the params object. Array-shaped parameters
+ * (muapi's lora_list, images_list-style) accumulate; single-value parameters
+ * are replaced, matching how the form edits them. The server's
+ * normalizeLoraItems coerces whatever shape ends up here.
+ */
+export function applyLoraValue(params: Record<string, unknown>, name: string, value: string, { append = true } = {}): Record<string, unknown> {
+  const cur = params[name]
+  if (append && Array.isArray(cur)) {
+    // Append as the string; the server's normalizeLoraItems accepts strings,
+    // objects and arrays alike.
+    return { ...params, [name]: [...cur, value] }
+  }
+  if (append && typeof cur === 'string' && cur.trim()) {
+    return { ...params, [name]: `${cur}\n${value}` }
+  }
+  return { ...params, [name]: value }
+}

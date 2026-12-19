@@ -8,7 +8,8 @@
  * Replicate deletes outputs roughly an hour after generation, which is why the
  * archiver exists: every terminal run is streamed into R2.
  */
-import { normalizeStatus } from '../providers.js';
+import { normalizeStatus } from '../status.js';
+import { buildApiBody, withPrompt } from '../params.js';
 
 const BASE = 'https://api.replicate.com/v1';
 const REP_FAIL = ['failed', 'canceled', 'cancelled'];
@@ -29,6 +30,17 @@ export const replicate = {
   base: BASE,
 
   apiKey(env) { return env.REPLICATE_API_TOKEN || ''; },
+
+  /**
+   * Replicate takes {version|model, input}; the prompt lives inside input.
+   * Input is schema-coerced like every other provider, so history rows and
+   * the upstream request agree on types.
+   */
+  buildPayload(model, { params, prompt }, schema) {
+    const input = withPrompt(buildApiBody(params || {}, schema), prompt);
+    const payload = model && model.version_id ? { version: model.version_id, input } : { input };
+    return { payload, input };
+  },
 
   /**
    * `body` is the raw Replicate prediction body: {version} or {model?}, {input}.

@@ -164,18 +164,26 @@ export function enhancementRejectReason(enhanced, rawPrompt) {
 }
 
 // ─────────────────────────── Provider call ───────────────────────────
+const CONNECT_TIMEOUT_MS = 15000;
+
 /**
- * Call the first LLM provider that answers with a usable completion.
+ * Walk the provider chain once. One implementation for buffered and
+ * streaming calls — the enhance route used to carry a second, drifting copy
+ * of this loop for SSE.
  *
- * @param {object} env
- * @param {object} opts
- * @param {string} opts.systemPrompt
- * @param {string} opts.userPrompt
- * @param {boolean} [opts.stream]  false buffers a single JSON answer
- * @param {function} [opts.onToken] receives the accumulated text on stream
- * @returns {Promise<{ok, content?, providerUsed?, modelUsed?, actualModel?, error?, tried?}>}
+ * Buffered:   callLLM(env, {systemPrompt, userPrompt}) -> {ok, content, …}
+ * Streaming:  const r = await callLLM(env, {…, stream: true});
+ *             if (r.ok) { const {content, actualModel} = await r.consume(onChunk) }
+ *
+ * `consume(onChunk)` is meant to run inside a ReadableStream's start(): it
+ * reads the upstream body, hands every raw chunk to onChunk immediately, and
+ * resolves with the accumulated answer. A 15s connect timeout applies to the
+ * initial fetch only (matching the previous apps); a stalled body read is the
+ * client's disconnect problem, as before.
+ *
+ * @returns {Promise<{ok, content?, providerUsed?, modelUsed?, actualModel?, consume?, error?, tried?}>}
  */
-export async function callLLM(env, { systemPrompt, userPrompt, stream = false, onToken, origin = '' }) {
+export async function callLLM(env, { systemPrompt, userPrompt, stream = false, origin = '' }) {
   const cfg = await getLLMConfig(env);
   const tried = [];
   let lastErr = null;
@@ -184,7 +192,7 @@ export async function callLLM(env, { systemPrompt, userPrompt, stream = false, o
     const apiKey = resolveProviderApiKey(p, env);
     if (!apiKey) { tried.push(`${p.model} @ ${baseUrl} → Missing API key`); lastErr = 'Missing API key'; continue; }
     const ctrl = new AbortController();
-    const to = setTimeout(() => ctrl.abort(), 20000);
+    const to = setTimeout(() => ctrl.abort(), CONNECT_TIMEOUT_MS);
     let res;
     try {
       res = await fetch(`${baseUrl}/chat/completions`, {
@@ -207,7 +215,7 @@ export async function callLLM(env, { systemPrompt, userPrompt, stream = false, o
       });
     } catch (e) {
       clearTimeout(to);
-      lastErr = e.name === 'AbortError' ? 'Timeout 20s' : e.message;
+      lastErr = e.name === 'AbortError' ? `Timeout ${CONNECT_TIMEOUT_MS / 1000}s` : e.message;
       tried.push(`${p.model} @ ${baseUrl} → ${lastErr}`);
       continue;
     }
@@ -220,38 +228,43 @@ export async function callLLM(env, { systemPrompt, userPrompt, stream = false, o
       tried.push(`${p.model} @ ${baseUrl} → ${String(lastErr).slice(0, 200)}`);
       continue;
     }
+
     if (!stream) {
       const j = await res.json().catch(() => null);
       const content = j?.choices?.[0]?.message?.content || '';
       if (!content) { lastErr = 'Empty LLM response'; tried.push(`${p.model} @ ${baseUrl} → ${lastErr}`); continue; }
       return { ok: true, content, providerUsed: baseUrl, modelUsed: p.model, actualModel: j.model || p.model };
     }
-    // Stream: forward raw SSE to the caller, accumulate content for persistence.
+
+    // Streaming: hand back a consumer the caller drives inside its own stream.
+    const upstream = res;
     const acc = createAccumulator();
     let actualModel = p.model;
-    const decoder = new TextDecoder();
-    const reader = res.body.getReader();
-    let buffer = '';
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-      const lines = buffer.split('\n');
-      buffer = lines.pop() || '';
-      for (const line of lines) {
-        if (!line.startsWith('data: ')) continue;
-        const d = line.slice(6).trim();
-        if (d === '[DONE]' || !d) continue;
-        try {
-          const j = JSON.parse(d);
-          accumulateDelta(acc, j.choices?.[0]?.delta);
-          if (j.model) actualModel = j.model;
-        } catch { /* partial */ }
+    const consume = async (onChunk) => {
+      const reader = upstream.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (onChunk) { try { onChunk(value); } catch { /* a closed client stream must not lose the answer */ } }
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split('\n');
+        buffer = lines.pop() || '';
+        for (const line of lines) {
+          if (!line.startsWith('data: ')) continue;
+          const d = line.slice(6).trim();
+          if (d === '[DONE]' || !d) continue;
+          try {
+            const j = JSON.parse(d);
+            accumulateDelta(acc, j.choices?.[0]?.delta);
+            if (j.model) actualModel = j.model;
+          } catch { /* partial chunk */ }
+        }
       }
-      if (onToken) onToken(acc.content);
-    }
-    if (!acc.content) { lastErr = 'Empty LLM response'; tried.push(`${p.model} @ ${baseUrl} → ${lastErr}`); continue; }
-    return { ok: true, content: acc.content, providerUsed: baseUrl, modelUsed: p.model, actualModel };
+      return { content: acc.content, actualModel };
+    };
+    return { ok: true, consume, providerUsed: baseUrl, modelUsed: p.model };
   }
   return { ok: false, error: String(lastErr || 'All LLM providers failed'), tried };
 }

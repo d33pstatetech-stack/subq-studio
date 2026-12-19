@@ -89,6 +89,24 @@ describe('pipeline queue', () => {
     expect(queue.getSnapshot()[0].finalUrl).toBe('https://cdn/ok.png')
   })
 
+  it('retry is ignored while an item is still running', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input)
+      const json = (o: unknown) => new Response(JSON.stringify(o), { status: 200, headers: { 'Content-Type': 'application/json' } })
+      if (url === '/api/generate') return json({ requestId: 'job-live' })
+      if (url === '/api/predictions/muapi/job-live') return json({ status: 'processing', outputs: [] })
+      return json({})
+    }))
+    const { queue } = await import('../lib/queue')
+    const item = queue.enqueue('https://cdn/src.png', [{ provider: 'muapi', modelId: 'up-a', modelName: 'Up A', inputParam: 'image_url', params: {} }])
+    await vi.waitFor(() => { expect(queue.getSnapshot()[0]?.stageStatus).toBe('polling') }, { timeout: 5000 })
+    queue.retry(item.id) // must not reset a live item
+    expect(queue.getSnapshot()[0].status).toBe('running')
+    expect(queue.getSnapshot()[0].stageIndex).toBe(0)
+    queue.cancel(item.id)
+    await vi.waitFor(() => { expect(queue.getSnapshot()[0]?.status).toBe('canceled') }, { timeout: 5000 })
+  })
+
   it('cancels a running item', async () => {
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input)

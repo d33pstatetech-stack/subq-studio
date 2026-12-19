@@ -182,30 +182,22 @@ export async function serveR2Object(env, key, request) {
   const obj = await env.MEDIA.get(key);
   if (!obj) return json({ error: 'not found' }, 404);
   const ct = guessContentType(key, obj.httpMetadata?.contentType);
-  const range = request.headers.get('range');
-  if (range) {
-    const m = /^bytes=(\d*)-(\d*)$/.exec(range.trim());
-    if (m) {
-      const size = obj.size;
-      let start = m[1] === '' ? null : parseInt(m[1], 10);
-      let end = m[2] === '' ? null : parseInt(m[2], 10);
-      if (start === null && end !== null) { start = Math.max(0, size - end); end = size - 1; }
-      else if (start !== null && end === null) { end = size - 1; }
-      if (start !== null && end !== null && Number.isFinite(start) && Number.isFinite(end) && start <= end && start < size) {
-        end = Math.min(end, size - 1);
-        const ranged = await env.MEDIA.get(key, { range: { offset: start, length: end - start + 1 } });
-        if (ranged) {
-          return new Response(ranged.body, {
-            status: 206,
-            headers: {
-              'Content-Type': ct, 'Accept-Ranges': 'bytes',
-              'Content-Range': `bytes ${start}-${end}/${size}`,
-              'Content-Length': String(end - start + 1),
-            },
-          });
-        }
-      }
-      return new Response('Requested Range Not Satisfiable', { status: 416, headers: { 'Content-Range': 'bytes */' + obj.size } });
+  const parsed = parseRange(request.headers.get('range'), obj.size);
+  if (parsed === 'invalid') {
+    return new Response('Requested Range Not Satisfiable', { status: 416, headers: { 'Content-Range': 'bytes */' + obj.size } });
+  }
+  if (parsed) {
+    const { start, end } = parsed;
+    const ranged = await env.MEDIA.get(key, { range: { offset: start, length: end - start + 1 } });
+    if (ranged) {
+      return new Response(ranged.body, {
+        status: 206,
+        headers: {
+          'Content-Type': ct, 'Accept-Ranges': 'bytes',
+          'Content-Range': `bytes ${start}-${end}/${obj.size}`,
+          'Content-Length': String(end - start + 1),
+        },
+      });
     }
   }
   return new Response(obj.body, {
@@ -213,7 +205,11 @@ export async function serveR2Object(env, key, request) {
   });
 }
 
-/** Parse a Range header against a size. Returns {start,end} | 'invalid' | null. */
+/**
+ * Parse a Range header against a size.
+ * Returns {start,end} (inclusive), 'invalid' for an unsatisfiable range, or
+ * null when there is no Range header at all.
+ */
 export function parseRange(range, size) {
   if (!range) return null;
   const m = /^bytes=(\d*)-(\d*)$/.exec(String(range).trim());
@@ -221,8 +217,14 @@ export function parseRange(range, size) {
   let start = m[1] === '' ? null : parseInt(m[1], 10);
   let end = m[2] === '' ? null : parseInt(m[2], 10);
   if (start === null && end === null) return 'invalid';
-  if (start === null) { start = Math.max(0, size - end); end = size - 1; }
-  else if (end === null) end = size - 1;
+  if (start === null) {
+    // Suffix range: bytes=-N means the last N bytes.
+    if (end <= 0) return 'invalid';
+    start = Math.max(0, size - end);
+    end = size - 1;
+  } else if (end === null) {
+    end = size - 1;
+  }
   if (!Number.isFinite(start) || !Number.isFinite(end) || start > end || start >= size) return 'invalid';
   return { start, end: Math.min(end, size - 1) };
 }

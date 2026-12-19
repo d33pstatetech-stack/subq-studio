@@ -6,7 +6,8 @@
  *   {code, message, data: {id, status, outputs, ...}}
  * Poll: GET {base}/predictions/{id}/result -> same envelope.
  */
-import { normalizeStatus } from '../providers.js';
+import { normalizeStatus } from '../status.js';
+import { buildApiBody, withPrompt } from '../params.js';
 
 const BASE = 'https://api.wavespeed.ai/api/v3';
 const WS_FAIL = ['failed', 'cancelled', 'canceled', 'timeout', 'deleted'];
@@ -27,6 +28,12 @@ export const wavespeed = {
   base: BASE,
 
   apiKey(env) { return env.WAVESPEED_API_KEY || ''; },
+
+  /** Params object with the prompt merged in, coerced against the schema. */
+  buildPayload(model, { params, prompt }, schema) {
+    const body = withPrompt(buildApiBody(params || {}, schema), prompt);
+    return { payload: body, input: body };
+  },
 
   async submit(env, model, body) {
     const key = this.apiKey(env);

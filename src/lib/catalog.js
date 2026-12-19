@@ -333,34 +333,64 @@ export async function syncProvider(env, provider, extra = {}) {
   if (!res.ok) return json({ error: res.error }, 502);
   const started = Date.now();
   let rows;
+  let partial = null;
   if (provider.id === 'muapi') rows = normalizeMuapiCatalog(res.models, res.spec);
   else if (provider.id === 'wavespeed') rows = normalizeWavespeedCatalog(res.catalog);
   else if (provider.id === 'replicate') {
-    // The collections union is fetched by the adapter; each model record is
-    // fetched by name and carries its own latest_version schema.
+    // The collections union is fetched by the adapter; each entry normally
+    // carries its own latest_version.openapi_schema, so the model record is
+    // used directly and only entries without a schema are fetched by name.
+    // A Worker request is capped at 1000 subrequests — the previous shape
+    // (one fetch per model, ~1100 total) died partway through every sync —
+    // so the walk runs under an explicit budget and reports a partial sync
+    // instead of failing opaque.
+    const SUBREQUEST_BUDGET = 900; // collections + fallback fetches, headroom for the rest of the request
+    let fetches = 0;
+    let budgetExhausted = false;
+    const upstream = (p) => {
+      if (fetches >= SUBREQUEST_BUDGET) { budgetExhausted = true; throw new Error('subrequest budget exhausted'); }
+      fetches += 1;
+      return res.upstream(p);
+    };
     const byName = new Map();
     for (const slug of res.collections) {
-      const col = await res.upstream(`/v1/collections/${slug}`);
+      const col = await upstream(`/v1/collections/${slug}`);
       for (const m of col.models || []) {
         const name = m.name ? `${m.owner}/${m.name}` : m.url?.split('/v1/models/')[1];
-        if (name && !byName.has(name)) byName.set(name, { owner: m.owner, name: m.name, collections: [slug] });
-        else if (name && byName.has(name)) byName.get(name).collections.push(slug);
+        if (!name) continue;
+        const prev = byName.get(name);
+        if (prev) prev.collections.push(slug);
+        else byName.set(name, { record: m, collections: [slug] });
       }
     }
     for (const extraName of extra.extraModels || []) {
       const [owner, name] = extraName.split('/');
-      if (owner && name) byName.set(extraName, { owner, name, collections: byName.get(extraName)?.collections || [] });
+      if (owner && name && !byName.has(extraName)) byName.set(extraName, { record: null, collections: [] });
     }
     rows = [];
+    let fetchedByName = 0;
     for (const [name, meta] of byName) {
+      let record = meta.record;
+      if (!record || !record.latest_version || !record.latest_version.openapi_schema) {
+        if (budgetExhausted) continue; // keep what we have; report partial
+        try {
+          record = await upstream(`/v1/models/${name}`);
+          fetchedByName += 1;
+        } catch { budgetExhausted = budgetExhausted || true; continue; }
+      }
       try {
-        const m = await res.upstream(`/v1/models/${meta.owner}/${meta.name}`);
-        rows.push(normalizeReplicateModel(m, meta.collections || []));
-      } catch { /* one dead model must not abort a 1000-model sync */ }
+        rows.push(normalizeReplicateModel(record, meta.collections || []));
+      } catch { /* one malformed record must not abort a 1000-model sync */ }
     }
+    if (budgetExhausted) {
+      // still write what was collected: a partial catalog beats none, and
+      // catalog_meta records that the next sync should finish the job.
+      console.warn(`replicate sync hit the subrequest budget after ${fetches} fetches; ${byName.size - rows.length} models skipped`);
+    }
+    partial = budgetExhausted ? { budget_exhausted: true, collected: rows.length, known: byName.size, fetched_by_name: fetchedByName } : null;
   } else {
     return json({ error: 'unknown provider' }, 404);
   }
   const stats = await writeCatalog(env, provider.id, rows);
-  return json({ ok: true, provider: provider.id, ...stats, took_ms: Date.now() - started, synced_at: new Date().toISOString() });
+  return json({ ok: true, provider: provider.id, ...stats, ...(partial || {}), took_ms: Date.now() - started, synced_at: new Date().toISOString() });
 }

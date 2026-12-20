@@ -206,6 +206,10 @@ not its entire public directory. Collection records already carry the input
 schema; per-model lookups are bounded and fill missing records only. The
 model cap defaults to 2,000 (`REPLICATE_SYNC_MAX_MODELS`). Refresh providers
 in separate requests to keep each sync within its Worker subrequest budget.
+Syncs write only new, changed, or removed catalog rows. To protect the shared
+D1 write quota, each provider allows one refresh at a time and waits two hours
+after a successful refresh before accepting another. Generations and browsing
+the stored catalog are not subject to this cooldown.
 
 Generate and pipeline parameter controls use the per-model schema stored in the
 catalog. After updating schema normalization or when a provider changes its

@@ -8,7 +8,7 @@
  *     dynamic_pricing, endpoint, estimate_endpoint, playground_url,
  *     llms_txt_url, version_id, run_count, is_official, schema, defaults }
  */
-import { json } from './http.js';
+import { bg, json } from './http.js';
 import { validateParams } from './params.js';
 
 // ─────────────────────────── shared classification ───────────────────────────
@@ -837,10 +837,11 @@ export function normalizeReplicateModel(m, collections = []) {
 
 // ─────────────────────────── write to D1 ───────────────────────────
 
-/** D1's batch() is atomic but bounded; above this we chunk and signal instead. */
-const ATOMIC_MAX_STATEMENTS = 100;
-const ATOMIC_MAX_BYTES = 400_000;
-const CHUNK = 50;
+const BATCH_MAX_STATEMENTS = 250;
+const BATCH_MAX_BYTES = 400_000;
+const SCHEMA_PAGE = 200;
+const SYNC_COOLDOWN_SECONDS = 2 * 60 * 60;
+const SYNC_LEASE_SECONDS = 30 * 60;
 
 function sqlNow() {
   return new Date().toISOString().replace('T', ' ').slice(0, 19);
@@ -850,40 +851,24 @@ function safeParse(text) {
   try { const v = JSON.parse(text || '{}'); return v && typeof v === 'object' ? v : {}; } catch { return {}; }
 }
 
-/**
- * Upsert the per-provider sync signal.
- * state: 'syncing' | 'ok' | 'failed' | 'unknown'.
- * `detail` may carry { error, progress, synced_at, total_models }.
- * Falls back to the pre-0002 column set so an un-migrated database still works.
- */
-export async function setSyncState(env, provider, state, detail = {}) {
-  const DB = env && env.DB;
-  if (!DB) return false;
-  const payload = detail || {};
-  const detailJson = JSON.stringify(payload).slice(0, 4000);
-  const error = payload.error ? String(payload.error).slice(0, 500) : null;
-  const lastSync = payload.synced_at || null;
-  const total = Number.isFinite(Number(payload.total_models)) ? Number(payload.total_models) : null;
+// Acquire on the database, not in Worker memory: other tabs and isolates share this lease.
+async function claimCatalogSync(DB, provider) {
+  const { meta } = await DB.prepare(`
+    INSERT INTO catalog_meta (provider, detail_json, sync_state) VALUES (?, json_object('started_at', datetime('now')), 'syncing')
+    ON CONFLICT(provider) DO UPDATE SET detail_json = excluded.detail_json, sync_state = 'syncing', sync_error = NULL
+    WHERE (catalog_meta.sync_state <> 'syncing' OR coalesce(datetime(json_extract(
+      CASE WHEN json_valid(catalog_meta.detail_json) THEN catalog_meta.detail_json ELSE '{}' END, '$.started_at'
+    )), '') <= datetime('now', ?))
+    AND (catalog_meta.sync_state <> 'ok' OR coalesce(datetime(catalog_meta.last_sync), '') <= datetime('now', ?))`
+  ).bind(provider, `-${SYNC_LEASE_SECONDS} seconds`, `-${SYNC_COOLDOWN_SECONDS} seconds`).run();
+  return meta.changes === 1;
+}
+
+async function recordSyncFailure(DB, provider, error) {
   try {
-    await DB.prepare(
-      `INSERT INTO catalog_meta (provider, last_sync, total_models, detail_json, sync_state, sync_error)
-       VALUES (?, ?, ?, ?, ?, ?)
-       ON CONFLICT(provider) DO UPDATE SET
-         last_sync = COALESCE(excluded.last_sync, catalog_meta.last_sync),
-         total_models = COALESCE(excluded.total_models, catalog_meta.total_models),
-         detail_json = excluded.detail_json,
-         sync_state = excluded.sync_state,
-         sync_error = excluded.sync_error`
-    ).bind(provider, lastSync, total, detailJson, state, error).run();
-    return true;
-  } catch {
-    try {
-      await DB.prepare(
-        "INSERT OR REPLACE INTO catalog_meta (provider, last_sync, total_models, detail_json) VALUES (?, COALESCE(?, datetime('now')), ?, ?)"
-      ).bind(provider, lastSync, total ?? 0, detailJson).run();
-    } catch { /* best effort */ }
-    return false;
-  }
+    await DB.prepare(`UPDATE catalog_meta SET sync_state = 'failed', sync_error = ?, detail_json = json_object('error', ?)
+      WHERE provider = ?`).bind(error.slice(0, 500), error.slice(0, 500), provider).run();
+  } catch { /* D1 may be out of writes; the sync lease will expire. */ }
 }
 
 /** The catalog signal for one provider (or all of them). Never throws. */
@@ -913,53 +898,97 @@ export async function readCatalogMeta(env, provider = null) {
   }
 }
 
-/**
- * Replace one provider's catalog rows.
- *
- * When the payload fits a single D1 batch (which is atomic), the deletes and
- * every insert go in one call: the catalog is never partially replaced. Larger
- * catalogs are chunked, and `catalog_meta.sync_state` carries the signal
- * ('syncing' → 'ok' / 'failed') that `/api/models`, `/api/catalog/status` and
- * `/api/health` surface, so a partial write is always detectable.
- */
+const MODEL_COLUMNS = ['name', 'description', 'category', 'family', 'group_of', 'cost', 'cost_currency',
+  'dynamic_pricing', 'endpoint', 'estimate_endpoint', 'playground_url', 'llms_txt_url', 'version_id', 'run_count', 'is_official'];
+
+/** Apply a delta. Do not rewrite an unchanged row, or touch unrelated indexes on updates. */
 export async function writeCatalog(env, provider, rows, detail = {}) {
   const DB = env.DB;
-  const prev = await DB.prepare('SELECT COUNT(*) AS c FROM models WHERE provider = ?').bind(provider).first();
-  const previous = prev ? prev.c : 0;
-  const statements = [
-    DB.prepare('DELETE FROM model_params WHERE provider = ?').bind(provider),
-    DB.prepare('DELETE FROM models WHERE provider = ?').bind(provider),
-  ];
-  let withParams = 0;
+  const { results: existing } = await DB.prepare(`SELECT id, ${MODEL_COLUMNS.join(', ')} FROM models WHERE provider = ?`).bind(provider).all();
+  const models = new Map(existing.map((r) => [r.id, r]));
+  const incoming = new Map(rows.map((r) => [r.id, r]));
+  if (incoming.size !== rows.length) throw new Error('Duplicate model IDs; the existing catalog was kept.');
+  const encoder = new TextEncoder();
+  const batches = [[]];
   let bytes = 0;
+  const add = (sql, ...args) => {
+    const size = sql.length + encoder.encode(JSON.stringify(args)).length;
+    let batch = batches.at(-1);
+    if (batch.length && (batch.length >= BATCH_MAX_STATEMENTS || bytes + size > BATCH_MAX_BYTES)) {
+      batch = [];
+      batches.push(batch);
+      bytes = 0;
+    }
+    batch.push(DB.prepare(sql).bind(...args));
+    bytes += size;
+  };
+  const changes = { inserted_models: 0, updated_models: 0, removed_models: 0, changed_schemas: 0, removed_schemas: 0 };
+  const pendingSchemas = new Map();
   for (const r of rows) {
-    statements.push(DB.prepare(
-      'INSERT INTO models (provider, id, name, description, category, family, group_of, cost, cost_currency, dynamic_pricing, endpoint, estimate_endpoint, playground_url, llms_txt_url, version_id, run_count, is_official) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
-    ).bind(
-      provider, r.id, r.name, r.description || '', r.category || '', r.family || null, r.group_of || null,
+    const values = [r.name, r.description || '', r.category || '', r.family || null, r.group_of || null,
       r.cost || 0, r.cost_currency || 'USD', r.dynamic_pricing ? 1 : 0, r.endpoint || '', r.estimate_endpoint || null,
-      r.playground_url || null, r.llms_txt_url || null, r.version_id || null, r.run_count || 0, r.is_official ? 1 : 0,
-    ));
-    bytes += JSON.stringify(r).length;
-    if (r.schema && Object.keys(r.schema).length) {
-      statements.push(DB.prepare('INSERT INTO model_params (provider, model_id, schema_json, defaults_json) VALUES (?, ?, ?, ?)')
-        .bind(provider, r.id, JSON.stringify(r.schema), JSON.stringify(r.defaults || {})));
-      withParams++;
-    }
-  }
-  const atomic = statements.length <= ATOMIC_MAX_STATEMENTS && bytes <= ATOMIC_MAX_BYTES;
-  try {
-    if (atomic) {
-      await DB.batch(statements);
+      r.playground_url || null, r.llms_txt_url || null, r.version_id || null, r.run_count || 0, r.is_official ? 1 : 0];
+    const stored = models.get(r.id);
+    if (!stored) {
+      add(`INSERT INTO models (provider, id, ${MODEL_COLUMNS.join(', ')}) VALUES (?, ?, ${values.map(() => '?').join(', ')})`, provider, r.id, ...values);
+      changes.inserted_models++;
     } else {
-      for (let i = 0; i < statements.length; i += CHUNK) await DB.batch(statements.slice(i, i + CHUNK));
+      const changed = MODEL_COLUMNS.map((col, i) => [col, values[i]]).filter(([col, val]) => stored[col] !== val);
+      if (changed.length) {
+        add(`UPDATE models SET ${changed.map(([col]) => `${col} = ?`).join(', ')}, updated_at = datetime('now') WHERE provider = ? AND id = ?`,
+          ...changed.map(([, val]) => val), provider, r.id);
+        changes.updated_models++;
+      }
     }
-  } catch (e) {
-    await setSyncState(env, provider, 'failed', { error: String((e && e.message) || e) });
-    throw e;
+    if (r.schema && Object.keys(r.schema).length) {
+      pendingSchemas.set(r.id, [JSON.stringify(r.schema), JSON.stringify(r.defaults || {})]);
+    }
   }
-  await setSyncState(env, provider, 'ok', { ...detail, synced_at: sqlNow(), total_models: rows.length, with_params: withParams });
-  return { total: rows.length, with_params: withParams, added: rows.length - previous, previous, atomic };
+  const withParams = pendingSchemas.size;
+  const removedSchemas = [];
+  const writeSchema = (id, [schema, defaults]) => {
+    add(`INSERT INTO model_params (provider, model_id, schema_json, defaults_json) VALUES (?, ?, ?, ?)
+      ON CONFLICT(provider, model_id) DO UPDATE SET schema_json = excluded.schema_json,
+        defaults_json = excluded.defaults_json, updated_at = datetime('now')`, provider, id, schema, defaults);
+    changes.changed_schemas++;
+  };
+  let cursor = '';
+  let schemaReads = 0;
+  while (true) {
+    const { results } = await DB.prepare(`SELECT model_id, schema_json, defaults_json FROM model_params
+      WHERE provider = ? AND model_id > ? ORDER BY model_id LIMIT ?`).bind(provider, cursor, SCHEMA_PAGE).all();
+    schemaReads++;
+    for (const stored of results) {
+      const next = pendingSchemas.get(stored.model_id);
+      if (!next) removedSchemas.push(stored.model_id);
+      else if (next[0] !== stored.schema_json || next[1] !== stored.defaults_json) writeSchema(stored.model_id, next);
+      pendingSchemas.delete(stored.model_id);
+    }
+    if (results.length < SCHEMA_PAGE) break;
+    cursor = results.at(-1).model_id;
+  }
+  for (const [id, next] of pendingSchemas) writeSchema(id, next);
+
+  // Retire only IDs absent from the new result, and only after upserts. A quota
+  // failure halfway through a large refresh never starts by emptying the catalog.
+  const remove = (table, column, ids) => {
+    for (let i = 0; i < ids.length; i += 200) {
+      add(`DELETE FROM ${table} WHERE provider = ? AND ${column} IN (SELECT value FROM json_each(?))`,
+        provider, JSON.stringify(ids.slice(i, i + 200)));
+    }
+  };
+  const removedModels = [...models.keys()].filter((id) => !incoming.has(id));
+  remove('model_params', 'model_id', removedSchemas);
+  remove('models', 'id', removedModels);
+  changes.removed_models = removedModels.length;
+  changes.removed_schemas = removedSchemas.length;
+  const syncedAt = sqlNow();
+  add(`UPDATE catalog_meta SET last_sync = ?, total_models = ?, detail_json = ?, sync_state = 'ok', sync_error = NULL WHERE provider = ?`,
+    syncedAt, rows.length, JSON.stringify({ ...detail, synced_at: syncedAt, total_models: rows.length, with_params: withParams, changes }), provider);
+  // Leave room under the D1 call ceiling for admission, metadata reads and failure reporting.
+  if (schemaReads + batches.length > 44) throw new Error('Catalog delta exceeds the D1 request budget; the existing catalog was kept.');
+  for (const batch of batches) await DB.batch(batch);
+  return { total: rows.length, with_params: withParams, added: rows.length - existing.length, previous: existing.length, atomic: batches.length === 1, changes };
 }
 
 /**
@@ -967,16 +996,36 @@ export async function writeCatalog(env, provider, rows, detail = {}) {
  * upstream difference (pagination, concurrency, caps, normalisation); this
  * function only records the signal and writes the rows.
  *
- * extra: { extraModels, maxModels, concurrency, onProgress }
+ * Admission must succeed before starting any upstream requests or background work.
  */
-export async function syncProvider(env, provider, extra = {}) {
-  const started = Date.now();
+export async function syncProvider(env, provider, extra = {}, backgroundCtx = null) {
   if (!provider || typeof provider.syncCatalog !== 'function' || typeof provider.normalizeCatalog !== 'function') {
     return json({ error: 'unknown provider' }, 404);
   }
-  const startedAt = new Date(started).toISOString();
-  await setSyncState(env, provider.id, 'syncing', { started_at: startedAt });
+  let claimed;
+  try {
+    claimed = await claimCatalogSync(env.DB, provider.id);
+  } catch {
+    return json({ error: 'Catalog refresh unavailable: D1 could not record the sync. Existing models were kept.', provider: provider.id }, 503);
+  }
+  if (!claimed) {
+    const [meta] = await readCatalogMeta(env, provider.id);
+    const active = meta?.state === 'syncing';
+    const timestamp = active ? meta.detail.started_at : meta?.last_sync;
+    const seconds = active ? SYNC_LEASE_SECONDS : SYNC_COOLDOWN_SECONDS;
+    const timestampMs = Date.parse(String(timestamp || '').replace(' ', 'T') + 'Z');
+    const retry = Math.max(1, Math.ceil((timestampMs + seconds * 1000 - Date.now()) / 1000) || seconds);
+    return json({ error: active ? 'Catalog refresh already running.' : `Catalog refreshed recently. Try again in ${Math.ceil(retry / 60)} min.`,
+      provider: provider.id, retry_after: retry }, 429, { 'Retry-After': String(retry) });
+  }
+  const work = refreshCatalog(env, provider, extra);
+  if (!backgroundCtx) return work;
+  bg(backgroundCtx, work);
+  return json({ ok: true, background: true, state: 'syncing', provider: provider.id, status_url: '/api/catalog/status' }, 202);
+}
 
+async function refreshCatalog(env, provider, extra) {
+  const started = Date.now();
   let res, rows;
   try {
     res = await provider.syncCatalog(env, {
@@ -989,7 +1038,7 @@ export async function syncProvider(env, provider, extra = {}) {
     if (!rows.length) throw new Error('Upstream returned no models; the existing catalog was kept.');
   } catch (e) {
     const error = String(e?.message || e);
-    await setSyncState(env, provider.id, 'failed', { error, started_at: startedAt });
+    await recordSyncFailure(env.DB, provider.id, error);
     return json({ error, sync_state: 'failed', provider: provider.id }, 502);
   }
 
@@ -1001,7 +1050,7 @@ export async function syncProvider(env, provider, extra = {}) {
     });
   } catch (e) {
     const error = 'Catalog write failed: ' + String(e?.message || e);
-    await setSyncState(env, provider.id, 'failed', { error, started_at: startedAt });
+    await recordSyncFailure(env.DB, provider.id, error);
     return json({ error, sync_state: 'failed', provider: provider.id }, 500);
   }
   return json({

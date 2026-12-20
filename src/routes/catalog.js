@@ -10,7 +10,7 @@
  *   GET  /api/catalog/status        sync state + progress per provider
  *   POST /api/sync                  re-harvest one or all provider catalogs
  */
-import { json, intParam, readJson, bg, safeDecode } from '../lib/http.js';
+import { json, intParam, readJson, safeDecode } from '../lib/http.js';
 import { getProvider, PROVIDER_IDS } from '../lib/providers.js';
 import { syncProvider, readCatalogMeta } from '../lib/catalog.js';
 import { mediaInputParams } from '../lib/params.js';
@@ -177,25 +177,21 @@ export async function handleCatalog(request, env, path, url, ctx) {
     };
     // A long Replicate harvest can run after the response; the client polls
     // GET /api/catalog/status for the signal and the progress counters.
-    if (body.background === true || body.background === '1' || body.background === 1) {
-      for (const p of targets) bg(ctx, syncProvider(env, p, extra));
-      return json({
-        ok: true, background: true, state: 'syncing',
-        providers: targets.map((p) => p.id),
-        status_url: '/api/catalog/status',
-      }, 202);
-    }
+    const background = body.background === true || body.background === '1' || body.background === 1;
+    if (targets.length === 1) return syncProvider(env, targets[0], extra, background ? ctx : null);
     const results = [];
     for (const p of targets) {
       try {
-        const res = await syncProvider(env, p, extra);
+        const res = await syncProvider(env, p, extra, background ? ctx : null);
         results.push({ provider: p.id, status: res.status, body: await res.json() });
       } catch (e) {
         results.push({ provider: p.id, status: 500, body: { error: String(e.message || e), sync_state: 'failed' } });
       }
     }
-    if (targets.length === 1) return json(results[0].body, results[0].status);
-    return json({ results });
+    if (!background) return json({ results });
+    const providers = results.filter((r) => r.status === 202).map((r) => r.provider);
+    return json({ ok: providers.length > 0, background: true, providers, results, status_url: '/api/catalog/status' },
+      providers.length ? 202 : results.some((r) => r.status >= 500) ? 503 : 429);
   }
 
   return null;

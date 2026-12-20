@@ -24,9 +24,47 @@ export function extractReplicateOutputs(output) {
   return flat.filter((u) => typeof u === 'string' && u).slice(0, 20);
 }
 
-const DEFAULT_SYNC_MAX_MODELS = 1000;
-const DEFAULT_SYNC_CONCURRENCY = 6;
+const SYNC_MAX_MODELS = 2000;
+const SYNC_MAX_CONCURRENCY = 6;
 const DEFAULT_SYNC_MAX_PAGES = 20;
+// Workers Free allows 50 external subrequests per invocation. A sync-all can
+// also fetch MuAPI and WaveSpeed; do not spend the whole budget on Replicate.
+const SYNC_REQUEST_BUDGET = 46;
+const MODEL_ID = /^[\w-][\w.-]*\/[\w-][\w.-]*$/;
+
+function hasSchema(record) {
+  const version = record?.latest_version;
+  return [version?.openapi_schema, version?._extras?.dereferenced_openapi_schema]
+    .some((schema) => schema && typeof schema === 'object' && Object.keys(schema).length > 0);
+}
+
+function modelName(record) {
+  const name = record?.owner && record?.name
+    ? `${record.owner}/${record.name}`
+    : String(record?.url || '').split('/v1/models/')[1];
+  return MODEL_ID.test(name) ? name : null;
+}
+
+function collectionPageUrl(base, current, next) {
+  const initial = new URL(`${base}/collections`);
+  // Support absolute, root-relative and query-only provider cursors, plus a
+  // path relative to the configured API prefix (e.g. /collections?cursor=…).
+  const url = new URL(next.replace(/^\/collections(?=\?|$)/, initial.pathname), current);
+  // Some Replicate pagination URLs advertise HTTP; never send the bearer over it.
+  if (url.protocol === 'http:' && initial.protocol === 'https:' && url.host === initial.host) url.protocol = 'https:';
+  if (url.origin !== initial.origin || url.pathname !== initial.pathname || url.username || url.password || url.hash) {
+    throw new Error('Replicate returned an invalid collection cursor');
+  }
+  return url.href;
+}
+
+function retainModel(record, name) {
+  // Collection records can include large examples. Keep only the metadata and
+  // schema consumed by the catalog normalizer.
+  const [owner, model] = name.split('/');
+  const { description, url, run_count, is_official, latest_version } = record;
+  return { owner, name: model, description, url, run_count, is_official, latest_version };
+}
 
 export const replicate = {
   id: 'replicate',
@@ -100,19 +138,10 @@ export const replicate = {
   },
 
   /**
-   * Catalog: union of curated collections (the firehose endpoint has no
-   * filters and is dominated by one-off forks). Schemas come from each
-   * model's latest_version.openapi_schema.
-   *
-   * Each `/collections/{slug}` payload already embeds every model's full
-   * record (owner, name, run_count, is_official, latest_version plus its
-   * openapi_schema), so the harvest is one request per collection — ~40
-   * subrequests for the entire curated catalog — instead of one per
-   * collection plus one per model. The per-model fan-out blew the Workers
-   * subrequest budget on the free plan (50 per invocation) and silently
-   * dropped 243 of 250 models. It paginates, fetches with bounded
-   * concurrency, stops at a hard cap and reports progress, so the caller can
-   * run it in the background and poll `GET /api/catalog/status`.
+   * Catalog: curated collections plus explicit pins, not every public model.
+   * Collections already embed each model's latest_version.openapi_schema.
+   * Use details only for named extras and to fill selected missing schemas
+   * with the spare request budget; never fan out to every model.
    *
    * opts: { maxModels, concurrency, maxPages, extraModels, onProgress }
    */
@@ -121,34 +150,54 @@ export const replicate = {
     if (!key) return { ok: false, error: 'REPLICATE_API_TOKEN not configured' };
     const base = this.baseUrl(env);
     const headers = { Authorization: `Bearer ${key}`, Accept: 'application/json' };
-    const maxModels = clampInt(opts.maxModels ?? env.REPLICATE_SYNC_MAX_MODELS, 1, 2000, DEFAULT_SYNC_MAX_MODELS);
-    const concurrency = clampInt(opts.concurrency ?? env.REPLICATE_SYNC_CONCURRENCY, 1, 16, DEFAULT_SYNC_CONCURRENCY);
-    const maxPages = clampInt(opts.maxPages, 1, 50, DEFAULT_SYNC_MAX_PAGES);
+    const maxModels = clampInt(opts.maxModels ?? env.REPLICATE_SYNC_MAX_MODELS, 1, SYNC_MAX_MODELS, SYNC_MAX_MODELS);
+    const concurrency = clampInt(opts.concurrency ?? env.REPLICATE_SYNC_CONCURRENCY, 1, SYNC_MAX_CONCURRENCY, SYNC_MAX_CONCURRENCY);
+    const maxPages = clampInt(opts.maxPages, 1, SYNC_REQUEST_BUDGET, DEFAULT_SYNC_MAX_PAGES);
     const onProgress = typeof opts.onProgress === 'function' ? opts.onProgress : null;
     const progress = (p) => { if (onProgress) { try { onProgress(p); } catch { /* progress is best effort */ } } };
+    let requests = 0;
 
     const getJson = async (url) => {
-      const r = await fetch(url, { headers });
-      if (!r.ok) throw new Error(`${url} -> ${r.status}`);
+      if (requests >= SYNC_REQUEST_BUDGET) throw new Error('Replicate request budget exhausted');
+      requests++;
+      const r = await fetch(url, { headers, redirect: 'error' });
+      if (!r.ok) {
+        await r.body?.cancel().catch(() => {});
+        const error = new Error(`Replicate HTTP ${r.status}`);
+        error.status = r.status;
+        throw error;
+      }
       return r.json();
     };
-    /** Follow Replicate's `next` links, bounded by maxPages. */
-    const paged = async (path) => {
-      const out = [];
-      let url = `${base}${path}`;
-      for (let page = 0; url && page < maxPages; page++) {
+    const fetchModel = async (name) => {
+      const record = await getJson(`${base}/models/${name}`);
+      if (modelName(record) !== name) throw new Error('Unexpected Replicate model response');
+      return retainModel(record, name);
+    };
+    /** Incomplete collection discovery must never replace a good catalog. */
+    const listCollections = async () => {
+      const slugs = new Set();
+      const visited = new Set();
+      let url = `${base}/collections`;
+      while (url) {
+        if (visited.has(url)) throw new Error('Replicate repeated a collection cursor');
+        if (visited.size >= maxPages) throw new Error('Replicate collection page limit reached');
+        visited.add(url);
         const body = await getJson(url);
-        const results = Array.isArray(body) ? body : (body.results || body.data || []);
-        out.push(...results);
-        const next = typeof body.next === 'string' && body.next && body.next !== url ? body.next : null;
-        url = next ? (/^https?:\/\//i.test(next) ? next : `${base}${next.startsWith('/') ? '' : '/'}${next}`) : null;
+        const results = Array.isArray(body) ? body : body?.results || body?.data;
+        if (!Array.isArray(results)) throw new Error('Unexpected Replicate collection list');
+        for (const collection of results) {
+          if (typeof collection?.slug === 'string' && collection.slug) slugs.add(collection.slug);
+        }
+        if (requests + slugs.size > SYNC_REQUEST_BUDGET) throw new Error('Replicate collections exceed the request budget');
+        url = typeof body.next === 'string' && body.next ? collectionPageUrl(base, url, body.next) : null;
       }
-      return out;
+      return [...slugs];
     };
 
     try {
-      const cols = await paged('/collections');
-      const slugs = [...new Set(cols.map((c) => c && c.slug).filter(Boolean))];
+      const slugs = await listCollections();
+      const collectionOrder = new Map(slugs.map((slug, i) => [slug, i]));
       progress({ phase: 'collections', done: 0, total: slugs.length });
 
       // Rows are collected per collection and only the compact normalised
@@ -162,13 +211,19 @@ export const replicate = {
           const col = await getJson(`${base}/collections/${encodeURIComponent(slug)}`);
           if (!Array.isArray(col.models)) throw new Error('Unexpected collection response');
           for (const m of col.models) {
-            const name = m.owner && m.name
-              ? `${m.owner}/${m.name}`
-              : String(m.url || '').split('/v1/models/')[1];
-            if (!name || !/^[^/]+\/[^/:]+$/.test(name)) continue;
+            const name = modelName(m);
+            if (!name) continue;
             const prev = byName.get(name);
-            if (prev) { if (!prev.collections.includes(slug)) prev.collections.push(slug); }
-            else byName.set(name, { name, collections: [slug], record: m });
+            if (prev) {
+              if (!prev.collections.includes(slug)) prev.collections.push(slug);
+              const incomingHasSchema = hasSchema(m);
+              const previousHasSchema = hasSchema(prev.record);
+              if ((incomingHasSchema && !previousHasSchema) ||
+                  (incomingHasSchema === previousHasSchema && collectionOrder.get(slug) < collectionOrder.get(prev.source))) {
+                prev.record = retainModel(m, name);
+                prev.source = slug;
+              }
+            } else byName.set(name, { name, collections: [slug], record: retainModel(m, name), source: slug });
           }
         } catch { failedCollections.push(slug); }
         seen += 1;
@@ -180,42 +235,69 @@ export const replicate = {
         return { ok: false, error: `Could not refresh ${failedCollections.length} Replicate collection(s); the existing catalog was kept.` };
       }
 
-      // Explicit extras not already present are fetched individually (1 request each).
-      const required = new Set(String(env.REPLICATE_PINNED_MODELS || '').split(',').map((name) => name.trim()).filter(Boolean));
-      const pinned = new Set();
+      // Required pins take priority over optional extras and schema backfills.
+      const required = new Set(String(env.REPLICATE_PINNED_MODELS || '').split(',').map((name) => name.trim()).filter((name) => MODEL_ID.test(name)));
+      const pinned = new Set(required);
+      const extras = Array.isArray(opts.extraModels) ? opts.extraModels : [];
+      for (const value of extras) {
+        const name = String(value || '').trim();
+        if (MODEL_ID.test(name)) pinned.add(name);
+      }
+      const detailsFetched = new Set();
       let missing = 0;
-      for (const extraName of [...required, ...(opts.extraModels || [])]) {
-        const name = String(extraName || '').trim();
-        if (!/^[^/]+\/[^/:]+$/.test(name) || pinned.has(name)) continue;
-        pinned.add(name);
+      for (const name of pinned) {
         if (byName.has(name)) continue;
-        try {
-          const record = await getJson(`${base}/models/${name.split('/').map(encodeURIComponent).join('/')}`);
-          byName.set(name, { name, collections: [], record });
-        } catch {
-          if (required.has(name)) return { ok: false, error: `Could not refresh pinned Replicate model ${name}; the existing catalog was kept.` };
-          missing++;
+        if (requests < SYNC_REQUEST_BUDGET) {
+          try {
+            const record = await fetchModel(name);
+            detailsFetched.add(name);
+            byName.set(name, { name, collections: [], record });
+            continue;
+          } catch { /* required pins fail the sync; optional extras may be unavailable */ }
         }
+        if (required.has(name)) return { ok: false, error: `Could not refresh pinned Replicate model ${name}; the existing catalog was kept.` };
+        missing++;
       }
 
       const all = [...byName.values()].sort((a, b) =>
+        Number(required.has(b.name)) - Number(required.has(a.name)) ||
         Number(pinned.has(b.name)) - Number(pinned.has(a.name)) ||
-        (Number(b.record && b.record.is_official ? 1 : 0) - Number(a.record && a.record.is_official ? 1 : 0)) ||
-        (Number(b.record && b.record.run_count || 0) - Number(a.record && a.record.run_count || 0)) ||
+        Number(!!b.record.is_official) - Number(!!a.record.is_official) ||
+        Number(b.record.run_count || 0) - Number(a.record.run_count || 0) ||
         a.name.localeCompare(b.name));
       const truncated = all.length > maxModels;
       const picked = all.slice(0, maxModels);
-      progress({ phase: 'models', done: picked.length, total: picked.length, scanned: all.length, truncated });
+      const lookups = picked.filter((e) => !hasSchema(e.record) && !detailsFetched.has(e.name))
+        .slice(0, SYNC_REQUEST_BUDGET - requests);
+      const unavailable = new Set();
+      let checked = 0;
+      await mapLimit(lookups, concurrency, async (entry) => {
+        try {
+          const record = await fetchModel(entry.name);
+          if (hasSchema(record)) entry.record = record;
+        } catch (e) {
+          if ((e?.status === 404 || e?.status === 410) && !entry.record.latest_version?.id && !pinned.has(entry.name)) {
+            unavailable.add(entry.name);
+          }
+        }
+        progress({ phase: 'schemas', done: ++checked, total: lookups.length });
+      });
+      const entries = picked.filter((e) => !unavailable.has(e.name)).map(({ name, collections, record }) => ({
+        name, collections: collections.sort((a, b) => collectionOrder.get(a) - collectionOrder.get(b)), record,
+      }));
+      progress({ phase: 'models', done: entries.length, total: entries.length, scanned: all.length, truncated });
 
-      const found = picked.filter((e) => e.record && typeof e.record === 'object');
       return {
         ok: true,
         collections: slugs,
-        entries: found,
+        entries,
         scanned: all.length,
         truncated,
         maxModels,
         missing,
+        schemaMissing: entries.filter((e) => !hasSchema(e.record)).length,
+        unavailable: unavailable.size,
+        requests,
       };
     } catch (e) {
       return { ok: false, error: 'Failed to fetch collections: ' + String((e && e.message) || e) };

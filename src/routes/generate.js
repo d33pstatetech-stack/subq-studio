@@ -14,7 +14,6 @@
  */
 import { json, readJson, bg, updateRun, safeDecode } from '../lib/http.js';
 import { getProvider } from '../lib/providers.js';
-import { patchStoredModelSchema } from '../lib/catalog.js';
 import { validateParams } from '../lib/params.js';
 import { isTerminal, normalizeRunStatus } from '../lib/status.js';
 import { insertRunWithCost, numericUsd, resolveRunCost } from '../lib/history.js';
@@ -50,7 +49,7 @@ async function modelRow(env, provider, modelId) {
 async function schemaRow(env, provider, modelId) {
   try {
     const p = await env.DB.prepare('SELECT schema_json FROM model_params WHERE provider = ? AND model_id = ?').bind(provider, modelId).first();
-    return p && p.schema_json ? patchStoredModelSchema(provider, modelId, JSON.parse(p.schema_json)) : null;
+    return p && p.schema_json ? JSON.parse(p.schema_json) : null;
   } catch { return null; }
 }
 

@@ -4,7 +4,7 @@ import { buildApiBody, normalizeLoraItems, withPrompt, mediaInputParams, validat
 import { enhancementRejectReason, accumulateDelta, createAccumulator, buildEnhancerSystemPrompt } from '../src/lib/enhancer.js';
 import { resolveGuideKey, isExcludedModel } from '../src/lib/prompt-guides.js';
 import { normName } from '../src/lib/lora.js';
-import { normalizeMuapiCatalog, normalizeReplicateModel, normalizeWavespeedCatalog, replicateInputSchema, patchStoredModelSchema } from '../src/lib/catalog.js';
+import { normalizeMuapiCatalog, normalizeReplicateModel, normalizeWavespeedCatalog, replicateInputSchema } from '../src/lib/catalog.js';
 import { parseRange } from '../src/lib/http.js';
 import { muapi } from '../src/lib/providers/muapi.js';
 import { replicate } from '../src/lib/providers/replicate.js';
@@ -348,29 +348,27 @@ test('WaveSpeed schema normalization preserves $defs refs, x-order-properties, o
   assert.equal(row.schema.loras.items.properties.scale.max, 2);
 });
 
-test('patchStoredModelSchema backfills verified stale Replicate rows without overwriting live options', () => {
-  const stale = {
-    prompt: { type: 'string', required: true },
-    model: { type: 'string', default: 'dev' },
-    aspect_ratio: { type: 'string', default: '1:1' },
-    output_format: { type: 'string', default: 'webp' },
-    megapixels: { type: 'string', default: '1' },
-    num_outputs: { type: 'number', min: 1, max: 4, default: 1 },
+test('catalog reads referenced request bodies without exposing read-only inputs', () => {
+  const spec = {
+    paths: { '/api/v1/demo': { post: { requestBody: { $ref: '#/components/requestBodies/Predict' } } } },
+    components: {
+      requestBodies: { Predict: { content: { 'application/json': { schema: { $ref: '#/components/schemas/Input' } } } } },
+      schemas: {
+        Input: { type: 'object', required: ['result_id'], properties: {
+          result_id: { allOf: [{ $ref: '#/components/schemas/ResultId' }] },
+          image: { type: 'string', format: 'uri', default: 'replace with file' },
+          strength: { type: 'number', minimum: 0, maximum: 1, default: 0.5 },
+        } },
+        ResultId: { type: 'string', readOnly: true },
+      },
+    },
   };
-  const patched = patchStoredModelSchema('replicate', 'd33pstatetech-stack/aznten-flux.1-dev-replicate', stale);
-  assert.deepEqual(patched.model.options, ['dev', 'schnell']);
-  assert.equal(patched.aspect_ratio.options.length, 12);
-  assert.deepEqual(patched.output_format.options, ['webp', 'jpg', 'png']);
-  assert.deepEqual(patched.megapixels.options, ['1', '0.25']);
-  assert.equal(patched.num_outputs.type, 'integer');
-
-  // Existing options are never overwritten.
-  const custom = { ...stale, model: { type: 'string', options: ['custom-only'] } };
-  const kept = patchStoredModelSchema('replicate', 'd33pstatetech-stack/aznten-flux.1-dev-replicate', custom);
-  assert.deepEqual(kept.model.options, ['custom-only']);
-
-  // Unverified or private models are untouched.
-  assert.equal(patchStoredModelSchema('replicate', 'd33pstatetech-stack/aznten_replicate', stale), stale);
+  const [row] = normalizeMuapiCatalog({ models: [{ name: 'demo' }] }, spec);
+  assert.deepEqual(row.schema, {
+    image: { type: 'string', format: 'uri' },
+    strength: { type: 'number', min: 0, max: 1, default: 0.5 },
+  });
+  assert.deepEqual(row.defaults, { strength: 0.5 });
 });
 
 test('buildApiBody and validateParams enforce typed options, integers, bounds, strings, arrays, objects, and unions', () => {

@@ -98,17 +98,32 @@ export const wavespeed = {
     return { ok: res.ok, status: res.ok ? 'canceled' : 'failed', raw: await res.json().catch(() => null) };
   },
 
-  /** Catalog: GET /api/v3/models returns every model WITH its request_schema. */
+  /** The authenticated bulk list includes each model's request schemas. */
   async syncCatalog(env) {
     const key = this.apiKey(env);
     if (!key) return { ok: false, error: 'WAVESPEED_API_KEY not configured' };
-    const res = await fetch(`${this.baseUrl(env)}/models`, { headers: { Authorization: `Bearer ${key}` } });
+    let res;
+    try {
+      res = await fetch(`${this.baseUrl(env)}/models`, {
+        headers: { Authorization: `Bearer ${key}` },
+        signal: AbortSignal.timeout(20_000),
+        redirect: 'error',
+      });
+    } catch {
+      return { ok: false, error: 'Failed to fetch WaveSpeed catalog' };
+    }
     if (!res.ok) return { ok: false, error: `Failed to fetch catalog (${res.status})` };
-    return { ok: true, catalog: await res.json() };
+    const catalog = await res.json().catch(() => null);
+    if (!Array.isArray(catalog?.data) || (catalog.code != null && catalog.code !== 200)) {
+      return { ok: false, error: 'Invalid WaveSpeed catalog response' };
+    }
+    const rows = normalizeWavespeedCatalog(catalog);
+    const missing = rows.filter((row) => !Object.keys(row.schema).length).length;
+    return { ok: true, rows, scanned: rows.length, missing };
   },
 
   /** The sync result -> catalog rows (kept out of the route layer). */
-  normalizeCatalog(res) { return normalizeWavespeedCatalog(res.catalog); },
+  normalizeCatalog(res) { return res.rows; },
 
   /** Account balance for the dashboard. */
   async balance(env) {

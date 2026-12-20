@@ -108,6 +108,11 @@ export function getParamType(name: string, spec: ParamSpec = {} as ParamSpec): P
   return 'string'
 }
 
+/** A UI-only nudge when the provider accepts unrestricted decimal values. */
+export function numericInputStep(spec: ParamSpec): number {
+  return spec.multipleOf ?? spec.step ?? (spec.type === 'integer' || spec.integer ? 1 : 0.01)
+}
+
 /** A slider is only useful for a small, discrete set of legal stops. */
 export function sliderBounds(spec: ParamSpec) {
   const { min, max } = spec
@@ -115,7 +120,7 @@ export function sliderBounds(spec: ParamSpec) {
   const step = spec.multipleOf ?? spec.step ?? (integer ? 1 : undefined)
   if (min == null || max == null || !Number.isFinite(max - min) || max <= min || !step || step < 0 || (max - min) / step > 100) return null
   if (spec.exclusiveMinimum === true || typeof spec.exclusiveMinimum === 'number' || spec.exclusiveMaximum === true || typeof spec.exclusiveMaximum === 'number') return null
-  if (spec.multipleOf != null && min % spec.multipleOf !== 0) return null
+  if (spec.multipleOf != null && Math.abs(min / spec.multipleOf - Math.round(min / spec.multipleOf)) > 1e-8) return null
   if (integer && (!Number.isInteger(min) || !Number.isInteger(step))) return null
   return { min, max, step }
 }

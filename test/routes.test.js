@@ -155,21 +155,20 @@ test('POST /api/generate validates params against stored schema before calling a
   } finally { restore(); }
 });
 
-test('stale stored D1 schema for aznten-flux.1-dev-replicate is patched on read and enforced before submit', async () => {
+test('stored provider choices are used for model detail and generation validation without model-specific overrides', async () => {
   const env = openEnv({ REPLICATE_API_TOKEN: 'r8_test' });
-  const modelId = 'd33pstatetech-stack/aznten-flux.1-dev-replicate';
-  const staleSchema = {
+  const modelId = 'owner/fixture-model';
+  const schema = {
     prompt: { type: 'string', required: true },
-    model: { type: 'string', default: 'dev' },
-    aspect_ratio: { type: 'string', default: '1:1' },
-    num_outputs: { type: 'number', min: 1, max: 4, default: 1 },
+    model: { type: 'string', options: ['standard', 'fast'], default: 'standard' },
+    num_outputs: { type: 'integer', min: 1, max: 4, default: 1 },
   };
-  await seedModel(env, { provider: 'replicate', id: modelId, endpoint: '' }, staleSchema, { model: 'dev', num_outputs: 1 });
+  await seedModel(env, { provider: 'replicate', id: modelId, endpoint: '' }, schema, { model: 'standard', num_outputs: 1 });
 
   const detailRes = await call(env, `/api/models/replicate/${encodeURIComponent(modelId)}`);
   assert.equal(detailRes.status, 200);
   const detail = await detailRes.json();
-  assert.deepEqual(detail.paramSchema.params.model.options, ['dev', 'schnell']);
+  assert.deepEqual(detail.paramSchema.params.model.options, ['standard', 'fast']);
   assert.equal(detail.paramSchema.params.num_outputs.type, 'integer');
 
   let called = false;

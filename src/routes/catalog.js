@@ -12,7 +12,7 @@
  */
 import { json, intParam, readJson, bg, safeDecode } from '../lib/http.js';
 import { getProvider, PROVIDER_IDS } from '../lib/providers.js';
-import { syncProvider, readCatalogMeta, patchStoredModelSchema } from '../lib/catalog.js';
+import { syncProvider, readCatalogMeta } from '../lib/catalog.js';
 import { mediaInputParams } from '../lib/params.js';
 
 // Names that mean "post-process an existing asset" rather than "generate".
@@ -85,7 +85,7 @@ export async function handleCatalog(request, env, path, url, ctx) {
         if (p) {
           try {
             paramSchema = {
-              params: patchStoredModelSchema(provider, id, JSON.parse(p.schema_json || '{}')),
+              params: JSON.parse(p.schema_json || '{}'),
               defaults: JSON.parse(p.defaults_json || '{}'),
             };
           } catch { /* keep empty */ }

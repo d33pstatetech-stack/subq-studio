@@ -70,7 +70,25 @@ describe('model controls', () => {
     expect(sliderBounds({ type: 'integer', min: 1, max: 4 })).toEqual({ min: 1, max: 4, step: 1 })
     expect(sliderBounds({ type: 'integer', min: 0, max: 4_294_967_295 })).toBeNull()
     expect(sliderBounds({ type: 'number', min: 0, max: 1 })).toBeNull()
+    expect(sliderBounds({ type: 'number', min: 0.3, max: 0.9, multipleOf: 0.1 })).toEqual({ min: 0.3, max: 0.9, step: 0.1 })
     expect(sliderBounds({ type: 'number', min: 0, max: 1, step: 0.1, exclusiveMinimum: true })).toBeNull()
+  })
+
+  it('nudges decimal fields without rounding submissions or changing integer controls', () => {
+    const schema: ParamSchema = { params: {
+      guidance: { type: 'number', min: 0, max: 20 },
+      frames: { type: 'integer', min: 1 },
+      speed: { type: 'number', min: 0, multipleOf: 0.25 },
+    }, defaults: {} }
+    act(() => root.render(<ParamForm schema={schema} params={{ guidance: 3.25, frames: 8, speed: 1 }} onChange={vi.fn()} provider="replicate" />))
+    act(() => container.querySelector<HTMLButtonElement>('button[aria-expanded="false"]')!.click())
+    const [guidance, frames, speed] = container.querySelectorAll<HTMLInputElement>('input[type="number"]')
+    guidance.stepUp()
+    frames.stepUp()
+    speed.stepUp()
+    expect([guidance.valueAsNumber, frames.valueAsNumber, speed.valueAsNumber]).toEqual([3.26, 9, 1.25])
+    expect(parameterErrors(schema, { guidance: '3.12345', frames: '9', speed: '1.25' })).toEqual({})
+    expect(submissionParams(schema, { guidance: '3.12345' })).toEqual({ guidance: 3.12345 })
   })
 
   it('coerces typed choices inside a list and rejects unsupported values', () => {

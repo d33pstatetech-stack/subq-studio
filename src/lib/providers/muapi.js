@@ -11,13 +11,70 @@
 import { normalizeStatus, upstreamFailure } from '../status.js';
 import { buildApiBody, withPrompt } from '../params.js';
 import { normalizeMuapiCatalog } from '../catalog.js';
-import { baseUrl as envBase, joinEndpoint } from '../util.js';
+import { baseUrl as envBase, joinEndpoint, mapLimit } from '../util.js';
 
 const BASE = 'https://api.muapi.ai/api/v1';
 const OPENAPI_URL = 'https://api.muapi.ai/openapi.json';
 const MUAPI_FAIL = ['failed', 'error', 'canceled', 'cancelled', 'timeout'];
 const MUAPI_DONE = ['completed', 'succeeded', 'success'];
 const MAX_UPLOAD_BYTES = 100 * 1024 * 1024;
+const DETAIL_CONCURRENCY = 5;
+const DETAIL_TIMEOUT_MS = 8_000;
+// Keep the bulk requests and detail lookups below the Worker subrequest ceiling.
+const MAX_DETAIL_REQUESTS = 44;
+
+function needsModelSchema(model, row) {
+  // Execution sandboxes are not media generation models.
+  if (!model || model.domain === 'sandbox' || !/^[a-zA-Z0-9][\w.-]*$/.test(model.name)) return false;
+  if (!Object.keys(row.schema).length) return true;
+  return Array.isArray(model.input_fields) && model.input_fields.some((name) => name !== 'webhook_url' && !Object.hasOwn(row.schema, name));
+}
+
+/** Translate the playground schema dialect, then use the same normalizer as bulk OpenAPI. */
+function detailSchemaNode(node) {
+  if (!node || typeof node !== 'object' || Array.isArray(node)) return node;
+  const out = { ...node };
+  if (node.type === 'int') {
+    const numbers = [node.minimum, node.maximum, node.minValue, node.maxValue, node.default, node.step,
+      ...(Array.isArray(node.enum) ? node.enum : [])];
+    // Legacy `int` also labels decimal controls (e.g. temperature, step .1).
+    out.type = numbers.some((n) => Number.isFinite(n) && !Number.isInteger(n)) ? 'number' : 'integer';
+  }
+  if (out.type === 'integer' || out.type === 'number') {
+    if (out.minimum === undefined && Number.isFinite(node.minValue)) out.minimum = node.minValue;
+    if (out.maximum === undefined && Number.isFinite(node.maxValue)) out.maximum = node.maxValue;
+  }
+  if (node.properties && typeof node.properties === 'object') {
+    out.properties = Object.fromEntries(Object.entries(node.properties).map(([k, v]) => [k, detailSchemaNode(v)]));
+  }
+  for (const key of ['items', 'additionalProperties']) {
+    if (node[key] && typeof node[key] === 'object') out[key] = detailSchemaNode(node[key]);
+  }
+  for (const key of ['allOf', 'anyOf', 'oneOf']) {
+    if (Array.isArray(node[key])) out[key] = node[key].map(detailSchemaNode);
+  }
+  return out;
+}
+
+function enrichModelSchema(model, row, record) {
+  if (record?.name !== model.name || record.endpoint !== model.endpoint) return row;
+  const doc = record.input_schema;
+  const input = doc?.schemas?.input_data;
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return row;
+
+  // Wrap the exact request schema in one path so shared normalization handles
+  // types, nested items, ordering, required fields, and webhook exclusion.
+  const path = '/api/v1/model-detail';
+  const detail = normalizeMuapiCatalog({ models: [{ ...model, endpoint: path }] }, {
+    ...doc,
+    paths: { [path]: { post: { requestBody: { content: { 'application/json': { schema: detailSchemaNode(input) } } } } } },
+  })[0];
+  const additions = Object.entries(detail.schema).filter(([name]) => !Object.hasOwn(row.schema, name));
+  if (!additions.length) return row;
+  const defaults = Object.fromEntries(additions.filter(([name]) => Object.hasOwn(detail.defaults, name))
+    .map(([name]) => [name, detail.defaults[name]]));
+  return { ...row, schema: { ...row.schema, ...Object.fromEntries(additions) }, defaults: { ...row.defaults, ...defaults } };
+}
 
 /** Flatten MuAPI's nested error shapes into one readable line. */
 export function flattenMuapiError(raw, status = 0) {
@@ -183,25 +240,48 @@ export const muapi = {
     return { ok: res.ok, status: res.ok ? 'canceled' : 'failed', raw: await res.json().catch(() => null) };
   },
 
-  /**
-   * Catalog sync from the live model list + OpenAPI spec. The heavy lifting
-   * (OpenAPI $ref resolution, schema extraction) lives in lib/catalog.js
-   * because it is parsing, not transport.
-   */
+  /** Sync bulk model metadata and OpenAPI, then ask the provider for exact-model schemas where needed. */
   async syncCatalog(env) {
+    const base = this.baseUrl(env);
     const key = this.apiKey(env);
     const headers = key ? { 'x-api-key': key } : {};
     const [catRes, specRes] = await Promise.all([
-      fetch(`${this.baseUrl(env)}/models`, { headers }),
+      fetch(`${base}/models`, { headers, redirect: 'error' }),
       fetch(OPENAPI_URL),
     ]);
     if (!catRes.ok) return { ok: false, error: `Failed to fetch catalog (${catRes.status})` };
     if (!specRes.ok) return { ok: false, error: `Failed to fetch OpenAPI spec (${specRes.status})` };
-    return { ok: true, models: await catRes.json(), spec: await specRes.json() };
+    const [models, spec] = await Promise.all([catRes.json(), specRes.json()]);
+    const rows = normalizeMuapiCatalog(models, spec);
+    const byName = new Map((models.models || []).map((model) => [model.name, model]));
+    const partial = rows.filter((row) => needsModelSchema(byName.get(row.id), row));
+    if (partial.length > MAX_DETAIL_REQUESTS) {
+      return { ok: false, error: `MuAPI needs ${partial.length} per-model schema lookups, above the Worker sync budget; the existing catalog was kept.` };
+    }
+    const enriched = await mapLimit(partial, DETAIL_CONCURRENCY, async (row) => {
+      try {
+        const model = byName.get(row.id);
+        const res = await fetch(`${base}/models/${encodeURIComponent(model.name)}`, {
+          headers, redirect: 'error', signal: AbortSignal.timeout(DETAIL_TIMEOUT_MS),
+        });
+        if (res.status === 404) return row;
+        if (!res.ok) return null;
+        return enrichModelSchema(model, row, await res.json());
+      } catch {
+        return null;
+      }
+    });
+    const failed = enriched.filter((row) => row === null).length;
+    // An upstream outage or rate limit must not replace previously stored schemas with incomplete ones.
+    if (failed) return { ok: false, error: `Could not refresh ${failed} MuAPI model schemas; the existing catalog was kept.` };
+    const replacements = new Map(enriched.map((row) => [row.id, row]));
+    const resolved = rows.map((row) => replacements.get(row.id) || row);
+    const missing = resolved.filter((row) => needsModelSchema(byName.get(row.id), row)).length;
+    return { ok: true, rows: resolved, scanned: rows.length, missing };
   },
 
   /** The sync result -> catalog rows (kept out of the route layer). */
-  normalizeCatalog(res) { return normalizeMuapiCatalog(res.models, res.spec); },
+  normalizeCatalog(res) { return res.rows || normalizeMuapiCatalog(res.models, res.spec); },
 
   /** Live price quote for a dynamic-pricing model. */
   async estimate(env, model, body) {

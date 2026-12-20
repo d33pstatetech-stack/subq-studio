@@ -1,7 +1,7 @@
 import { useEffect, useId, useRef, useState } from 'react'
 import type { ParamOption, ParamSchema, ParamSpec, ProviderId } from '../lib/types'
 import { isR2Ref, r2Ref, r2RefKey, storageFileUrl, storageList, storageUpload } from '../lib/api'
-import { getParamType, isLoraParam, mediaParamKind, optionIndex, sliderBounds } from '../lib/params'
+import { getParamType, isLoraParam, mediaParamKind, numericInputStep, optionIndex, sliderBounds } from '../lib/params'
 import { Badge, Button, Field, IconButton, Input, Modal, Select, Spinner, Textarea, Toggle } from '../ui/primitives'
 import Icon from '../ui/Icon'
 import { cn } from '../ui/primitives'
@@ -230,7 +230,7 @@ export default function ParamForm({ schema, params, onChange, showPrompt, errors
   if (!entries.length) {
     return (
       <p className="rounded-xl border border-dashed border-line px-3 py-6 text-center text-micro text-t3">
-        This model publishes no parameter schema. The prompt is sent as-is.
+        No parameter schema is available for this model. Check the provider page for supported inputs.
       </p>
     )
   }
@@ -327,8 +327,6 @@ export default function ParamForm({ schema, params, onChange, showPrompt, errors
       case 'range':
       case 'number': {
         const bounds = type === 'range' ? sliderBounds(spec) : null
-        const integer = spec.type === 'integer' || spec.integer
-        const unit = spec.multipleOf ?? spec.step
         if (bounds && typeof value === 'number' && !error) {
           return (
             <Field key={name} label={label} required={spec.required} hint={String(value)} error={error} description={spec.description}>
@@ -344,7 +342,8 @@ export default function ParamForm({ schema, params, onChange, showPrompt, errors
         const hint = [lower, upper].filter(Boolean).join(' · ')
         return (
           <Field key={name} label={label} required={spec.required} hint={hint} error={error} description={spec.description}>
-            <Input type="number" min={spec.min} max={spec.max} step={unit ?? (integer ? 1 : 'any')}
+            <Input type="number" min={spec.min} max={spec.max} step={numericInputStep(spec)}
+              inputMode={spec.type === 'integer' || spec.integer ? 'numeric' : 'decimal'}
               value={String(v)} onChange={(e) => onChange(name, e.target.value)} />
           </Field>
         )

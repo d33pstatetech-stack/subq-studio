@@ -9,6 +9,7 @@
  *     llms_txt_url, version_id, run_count, is_official, schema, defaults }
  */
 import { json } from './http.js';
+import { validateParams } from './params.js';
 
 // ─────────────────────────── shared classification ───────────────────────────
 const STRIP_SUFFIXES = [
@@ -534,6 +535,7 @@ function normalizeSchemaNode(prop, ctx, depth = 0, seenRefs = new Set(), fallbac
   if ((prop.properties && typeof prop.properties === 'object') || reqSet.size) {
     const props = {};
     for (const [k, child] of Object.entries(prop.properties || {})) {
+      if (isReadOnlyInput(child, ctx)) { reqSet.delete(k); continue; }
       const childSpec = normalizeSchemaNode(child, ctx, depth + 1, seenRefs, 'string');
       if (reqSet.has(k)) childSpec.required = true;
       props[k] = childSpec;
@@ -550,6 +552,21 @@ function normalizeSchemaNode(prop, ctx, depth = 0, seenRefs = new Set(), fallbac
   }
 
   return applyOuterMeta(spec, prop, { isConst: prop.const !== undefined });
+}
+
+function isReadOnlyInput(node, ctx, depth = 0) {
+  if (!node || typeof node !== 'object' || depth > MAX_SCHEMA_DEPTH) return false;
+  if (node.readOnly === true) return true;
+  return (node.$ref && isReadOnlyInput(resolveRef(node.$ref, ctx), ctx, depth + 1)) ||
+    (Array.isArray(node.allOf) && node.allOf.some((part) => isReadOnlyInput(part, ctx, depth + 1)));
+}
+
+function jsonRequestSchema(requestBody, doc) {
+  let body = requestBody;
+  for (let depth = 0; body?.$ref && !body.content && depth < MAX_SCHEMA_DEPTH; depth++) {
+    body = resolveJsonPointer(body.$ref, doc);
+  }
+  return body?.content?.['application/json']?.schema ?? null;
 }
 
 /** Resolve top-level $ref / allOf on an object request schema and return merged properties + required. */
@@ -619,73 +636,23 @@ function extractObjectParams(schemaNode, ctx, { skip = [] } = {}) {
   const params = {};
   const defaults = {};
   for (const [name, prop] of orderedEntries(properties, orderList)) {
-    if (skipSet.has(name)) continue;
+    if (skipSet.has(name) || isReadOnlyInput(prop, ctx)) continue;
     const spec = normalizeSchemaNode(prop, ctx, 0, new Set(), 'string');
     if (reqSet.has(name)) spec.required = true;
+    if (spec.default !== undefined) {
+      // A provider example/default can disagree with its input constraints.
+      // Leave it unset instead of pre-filling a value that blocks submission.
+      if (Object.hasOwn(validateParams({ [name]: spec.default }, { [name]: spec }), name)) delete spec.default;
+      else defaults[name] = spec.default;
+    }
     params[name] = spec;
-    if (spec.default !== undefined) defaults[name] = spec.default;
   }
   return { params, defaults };
 }
 
-/**
- * Verified exact-model backfill for stale stored D1 rows created before
- * Replicate `$ref`/`allOf` enum resolution existed.
- *
- * Source verified directly from live provider schema HTML:
- *   https://replicate.com/d33pstatetech-stack/aznten-flux.1-dev-replicate/api/schema
- *
- * Note: `d33pstatetech-stack/aznten_replicate` is private (public 404), so it
- * is intentionally NOT patched here and relies on authenticated `POST /api/sync`.
- * Patches only fill missing `options` / `integer` on existing keys and never
- * overwrite live-synced `options`.
- */
-const VERIFIED_STORED_SCHEMA_PATCHES = {
-  'replicate:d33pstatetech-stack/aznten-flux.1-dev-replicate': {
-    model: { options: ['dev', 'schnell'] },
-    aspect_ratio: { options: ['1:1', '16:9', '21:9', '3:2', '2:3', '4:5', '5:4', '3:4', '4:3', '9:16', '9:21', 'custom'] },
-    output_format: { options: ['webp', 'jpg', 'png'] },
-    megapixels: { options: ['1', '0.25'] },
-    width: { type: 'integer' },
-    height: { type: 'integer' },
-    num_outputs: { type: 'integer' },
-    num_inference_steps: { type: 'integer' },
-    output_quality: { type: 'integer' },
-    seed: { type: 'integer' },
-  },
-};
-
-export function patchStoredModelSchema(provider, modelId, schema) {
-  if (!schema || typeof schema !== 'object') return schema;
-  const patch = VERIFIED_STORED_SCHEMA_PATCHES[`${provider}:${modelId}`];
-  if (!patch) return schema;
-  let changed = false;
-  const next = { ...schema };
-  for (const [name, fill] of Object.entries(patch)) {
-    const existing = next[name];
-    if (!existing || typeof existing !== 'object') continue;
-    let updated = existing;
-    if (fill.options && (!Array.isArray(existing.options) || !existing.options.length)) {
-      updated = { ...updated, options: [...fill.options] };
-    }
-    if (fill.type === 'integer' && existing.type === 'number' && !existing.integer) {
-      updated = { ...updated, type: 'integer' };
-    }
-    if (updated !== existing) {
-      next[name] = updated;
-      changed = true;
-    }
-  }
-  return changed ? next : schema;
-}
-
 // ─────────────────────────── MuAPI ───────────────────────────
 function extractMuapiSchema(pathItem, spec) {
-  const post = pathItem && pathItem.post;
-  if (!post || !post.requestBody) return null;
-  const content = post.requestBody.content;
-  if (!content || !content['application/json']) return null;
-  const s = content['application/json'].schema;
+  const s = jsonRequestSchema(pathItem?.post?.requestBody, spec);
   if (!s) return null;
   const schemas = (spec && spec.components && spec.components.schemas) || {};
   return extractObjectParams(s, { schemas, docs: [spec] }, { skip: ['webhook_url'] });
@@ -711,7 +678,7 @@ export function normalizeMuapiCatalog(catalog, spec) {
   const out = [];
   for (const m of catalog.models || []) {
     const name = m.name;
-    if (!name || m.is_enabled === false || m.is_enabled === 0 || m.is_coming_soon === true) continue;
+    if (!name || m.domain === 'sandbox' || m.is_enabled === false || m.is_enabled === 0 || m.is_coming_soon === true) continue;
     const openAPIPath = (paths[m.endpoint]?.post ? m.endpoint : lookup[name]) || null;
     const pathItem = openAPIPath ? paths[openAPIPath] : null;
     const tagCategory = TAG_TO_CATEGORY[pathItem?.post?.tags?.[0]];
@@ -750,7 +717,7 @@ function wsCategoryFor(type, id) {
   if (t === 'upscale-image') return 'Image Upscale';
   if (t === 'upscale-video') return 'Video Upscale';
   const group = inferGroupOf(t);
-  if (group !== 'other') return t.split('-').map((part) => part === '3d' ? '3D' : part[0].toUpperCase() + part.slice(1)).join(' ');
+  if (group !== 'other') return t.split('-').filter(Boolean).map((part) => part === '3d' ? '3D' : part[0].toUpperCase() + part.slice(1)).join(' ');
   return namedTask(id) || 'Other';
 }
 function wsFamilyFor(id) {
@@ -769,14 +736,21 @@ export function normalizeWavespeedCatalog(catalog) {
     const category = wsCategoryFor(m.type, id);
     const groupOf = inferGroupOf(category);
     const apiSchemas = (m.api_schema && Array.isArray(m.api_schema.api_schemas)) ? m.api_schema.api_schemas : [];
-    const apiPath = apiSchemas.map((s) => s && s.api_path).find((p) => p && p.startsWith('/api/v3/')) || `/api/v3/${id}`;
-    const hasRequestSchema = (s) => s && s.request_schema && (s.request_schema.properties || s.request_schema.allOf || s.request_schema.$ref);
-    const entry = apiSchemas.find((s) => s && s.api_path === apiPath && hasRequestSchema(s))
-      || apiSchemas.find(hasRequestSchema);
+    const defaultPath = `/api/v3/${id}`;
+    const method = (s) => String(s?.method || '').toUpperCase();
+    const isRun = (s) => s?.type === 'model_run' && (!method(s) || method(s) === 'POST');
+    const hasRequestSchema = (s) => s?.request_schema && typeof s.request_schema === 'object';
+    // Do not pair a prediction-status GET path with the model-run POST schema.
+    const entry = apiSchemas.find((s) => isRun(s) && hasRequestSchema(s))
+      || apiSchemas.find((s) => method(s) === 'POST' && s.api_path === defaultPath && hasRequestSchema(s))
+      || apiSchemas.find((s) => !method(s) && s?.api_path === defaultPath && hasRequestSchema(s))
+      || apiSchemas.find((s) => isRun(s))
+      || apiSchemas.find((s) => !s?.type && !method(s) && hasRequestSchema(s));
+    const apiPath = typeof entry?.api_path === 'string' && entry.api_path.startsWith('/api/v3/') ? entry.api_path : defaultPath;
     const reqSchema = entry?.request_schema || null;
-    const wsSchemas = reqSchema?.components?.schemas || m.api_schema?.components?.schemas || {};
+    const wsSchemas = reqSchema?.components?.schemas || entry?.components?.schemas || m.api_schema?.components?.schemas || {};
     const { params, defaults } = reqSchema
-      ? extractObjectParams(reqSchema, { schemas: wsSchemas, docs: [reqSchema, m.api_schema, m].filter(Boolean) })
+      ? extractObjectParams(reqSchema, { schemas: wsSchemas, docs: [reqSchema, entry, m.api_schema, m].filter(Boolean) })
       : { params: {}, defaults: {} };
     out.push({
       id, name: m.name || id, description: String(m.description || '').slice(0, 500),
@@ -828,7 +802,7 @@ export function replicateInputSchema(latestVersion) {
   const ctx = { schemas: components, docs: [schema] };
   let input = components.Input || null;
   if (!input) {
-    const reqBodySchema = schema.paths?.['/predictions']?.post?.requestBody?.content?.['application/json']?.schema;
+    const reqBodySchema = jsonRequestSchema(schema.paths?.['/predictions']?.post?.requestBody, schema);
     if (reqBodySchema) {
       const flatReq = flattenObjectSchema(reqBodySchema, ctx);
       if (flatReq.properties.input) input = flatReq.properties.input;
@@ -1023,7 +997,7 @@ export async function syncProvider(env, provider, extra = {}) {
   try {
     stats = await writeCatalog(env, provider.id, rows, {
       truncated: !!res.truncated, scanned: res.scanned ?? rows.length,
-      missing: res.missing ?? 0, max_models: res.maxModels ?? null,
+      missing: res.missing ?? 0, unavailable: res.unavailable ?? 0, max_models: res.maxModels ?? null,
     });
   } catch (e) {
     const error = 'Catalog write failed: ' + String(e?.message || e);
@@ -1038,6 +1012,7 @@ export async function syncProvider(env, provider, extra = {}) {
     truncated: !!res.truncated,
     scanned: res.scanned ?? rows.length,
     missing: res.missing ?? 0,
+    unavailable: res.unavailable ?? 0,
     max_models: res.maxModels ?? null,
     took_ms: Date.now() - started,
     synced_at: new Date().toISOString(),

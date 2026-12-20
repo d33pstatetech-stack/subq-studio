@@ -65,7 +65,7 @@ CF_ACCESS_AUD = "1a49f7a16525cb6ae6901b049d377336875556f1f74a64398a28557bac5f40d
 # Restrict the output archiver to known provider CDNs (comma-separated suffixes).
 # ARCHIVE_HOST_ALLOWLIST = "replicate.delivery,api.muapi.ai,api.wavespeed.ai"
 # Replicate catalog sync budget (hard cap + concurrency) for one invocation.
-# REPLICATE_SYNC_MAX_MODELS = "1000"
+# REPLICATE_SYNC_MAX_MODELS = "2000"
 # REPLICATE_SYNC_CONCURRENCY = "6"
 # Owner models, independent of the curated collections and distinct from LoRA weights.
 REPLICATE_PINNED_MODELS = "d33pstatetech-stack/aznten_replicate,d33pstatetech-stack/aznten-flux.1-dev-replicate"

@@ -201,14 +201,21 @@ Everything is under `/api` and protected by Cloudflare Access in production
 
 `/api/history/runs` accepts `since`/`until` (UTC timestamps), `rated`/`unrated`,
 `min_rating`, `order`, `model_like`, and returns the extracted `prompt` next to
-`input_preview`. Replicate catalog sync harvests one request per curated
-collection (models arrive with their full `latest_version` schema), so a full
-~1000-model harvest stays inside the Workers free-plan subrequest budget; the
-default cap is 1000 (`REPLICATE_SYNC_MAX_MODELS`).
+`input_preview`. Replicate sync uses curated collections and configured pins,
+not its entire public directory. Collection records already carry the input
+schema; per-model lookups are bounded and fill missing records only. The
+model cap defaults to 2,000 (`REPLICATE_SYNC_MAX_MODELS`). Refresh providers
+in separate requests to keep each sync within its Worker subrequest budget.
 
 Generate and pipeline parameter controls use the per-model schema stored in the
 catalog. After updating schema normalization or when a provider changes its
 model options, use **Sync catalog from providers** to refresh stored schemas.
+Run `node scripts/audit-catalog-schemas.mjs [provider]` with provider credentials
+in the environment to check live coverage using the same adapters and
+normalizer, without writing to D1 or submitting any generations. For a
+production-equivalent Replicate audit, set the same pin and model-cap
+configuration as the Worker. Decimal fields without a provider-defined step
+nudge by `0.01` without rounding manually entered values.
 
 ## Security
 

@@ -57,16 +57,23 @@ provider name:
 ```js
 { id, label, secretName, usesCatalog,
   apiKey(env),
-  submit(env, model, body, opts) -> { ok, status, jobId, data, error },
+  buildPayload(model, { params, prompt }, schema)
+    -> { payload, input },        // provider-shaped body + logical input
+  submit(env, model, payload, opts) -> { ok, status, jobId, data, error },
   poll(env, jobId)              -> { ok, status, outputs, error, raw },
   cancel(env, jobId)            -> { ok, status, raw },
   syncCatalog(env)             -> { ok, ... }
 }
 ```
 
-`poll()` always returns the same status vocabulary -- `queued | processing |
-completed | failed | canceled` -- so the client polls one contract regardless of
-which provider produced the job.
+`buildPayload` is the only place that knows a provider's request shape
+(Replicate wraps `{version, input}`; MuAPI/WaveSpeed send the coerced params
+object with the prompt merged in). `poll()` always returns the same status
+vocabulary -- `queued | processing | completed | failed | canceled`
+(`src/lib/status.js`) -- and a terminal answer is a successful poll even when
+the provider reported the failure with a non-2xx HTTP status (MuAPI does), so
+the client always receives the real error text. The client polls one contract
+regardless of which provider produced the job.
 
 ### Data model (one D1 database)
 
@@ -79,10 +86,12 @@ which provider produced the job.
 | Dashboard | `balance_cache`, `manual_balances` |
 
 R2 (`MEDIA`) is the only asset store. Uploads go under `uploads/`; generated
-outputs are saved under `<provider>/jobs/<job-hash>/<output-index>.<ext>` when
-an API poll observes completion. History and Results prefer the archived copy.
-If the browser leaves before completion, reopen Generate to resume checking the
-known job in that tab. This Worker does not independently poll abandoned jobs.
+outputs are saved under `<provider>/jobs/<job-hash>/<output-index>.<ext>`.
+History and Results prefer the archived copy. The browser can check for immediate
+results; a Cloudflare Cron Trigger also checks up to three due jobs each minute
+for up to two hours after submission, including jobs with incomplete archives.
+It never submits or cancels provider jobs. Apply D1 migration `0004` before
+deploying the Worker with the trigger.
 
 ### Pipeline queue (upscale / enhance chains)
 

@@ -23,8 +23,17 @@ Cloudflare Workers. Worker at `src/`, SPA at `client/`.
 - `wrangler.toml` needs `binding = "ASSETS"` in `[assets]` for `env.ASSETS` to
   exist in the Worker; without it the SPA fallback cannot run.
 - Replicate sends `{version, input}`; MuAPI/WaveSpeed send the params object
-  directly with the prompt merged in. `src/routes/generate.js` is the one place
-  that knows this.
+  directly with the prompt merged in. That difference lives in each adapter's
+  `buildPayload`; routes must not branch on provider names.
+- `src/lib/status.js` owns the job-status contract. Adapters import it from
+  there — importing `normalizeStatus` from `providers.js` inside an adapter
+  creates a circular import that throws when the adapter is loaded first.
+- A terminal poll result is HTTP 200 even when the provider reported failure
+  with a non-2xx status; the error travels in the body. Returning 502 makes the
+  client throw and lose the real message.
+- LoRA values go in the model's adapter parameter (`lora_list`, `extra_lora`,
+  `lora_weights`…), never into the prompt text — providers ignore a weights
+  URL in a prompt.
 - Only `choices[0].delta.content` is the enhanced prompt. `reasoning_content`
   is chain-of-thought and must never be persisted or shown as the result.
 - A 200 from an LLM can still be a refusal. `enhancementRejectReason` guards it.

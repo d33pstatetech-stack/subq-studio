@@ -2,7 +2,7 @@
  * Cross-cutting routes: health, the HuggingFace file proxy and the Jev judge.
  *
  *   GET  /api/health
- *   GET  /api/hf/file?repo=owner/repo&file=path  (allowlisted repos only)
+ *   GET  /api/hf/file?repo=owner/repo&file=path&ref=main  (allowlisted repos only)
  *   POST /api/judge      {state, questions, model?, timeoutMs?}
  *   POST /api/judge/log  {app, model, question, probability, elapsed_ms}
  *
@@ -81,11 +81,13 @@ export async function handleMisc(request, env, path, url, ctx, auth) {
   if (path === '/api/hf/file' && request.method === 'GET') {
     const repo = String(url.searchParams.get('repo') || '');
     const file = String(url.searchParams.get('file') || '');
-    if (!/^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/.test(repo) || !file) return json({ error: 'repo and file required' }, 400);
+    const ref = url.searchParams.get('ref') ?? 'main';
+    if (!/^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/.test(repo) || !isSafeRepoFile(repo) || !file) return json({ error: 'repo and file required' }, 400);
     if (!isSafeRepoFile(file)) return json({ error: 'file must be a relative path inside the repo' }, 400);
+    if (!/^[A-Za-z0-9._-]+$/.test(ref) || ref === '.' || ref === '..') return json({ error: 'invalid ref' }, 400);
     if (!hfRepoAllowed(env, repo)) return json({ error: 'repo not allowlisted (HF_PROXY_REPO_ALLOWLIST)' }, 403);
     const encoded = file.split('/').map((seg) => encodeURIComponent(seg)).join('/');
-    const hfUrl = `https://huggingface.co/${repo}/resolve/main/${encoded}`;
+    const hfUrl = `https://huggingface.co/${repo}/resolve/${ref}/${encoded}`;
     const headers = { 'User-Agent': HF_UA };
     if (env.HUGGINGFACE_API_KEY) headers.Authorization = `Bearer ${env.HUGGINGFACE_API_KEY}`;
     const hfRes = await fetch(hfUrl, { headers });

@@ -6,7 +6,8 @@
  *   {code, message, data: {id, status, outputs, ...}}
  * Poll: GET {base}/predictions/{id}/result -> same envelope.
  */
-import { normalizeStatus, upstreamFailure } from '../providers.js';
+import { normalizeStatus, upstreamFailure } from '../status.js';
+import { buildApiBody, withPrompt } from '../params.js';
 import { normalizeWavespeedCatalog } from '../catalog.js';
 import { baseUrl as envBase, joinEndpoint } from '../util.js';
 
@@ -36,6 +37,12 @@ export const wavespeed = {
   /** A stored catalog endpoint resolved against the configured base. */
   endpointUrl(env, endpoint) { return joinEndpoint(this.baseUrl(env), endpoint); },
 
+  /** Params object with the prompt merged in, coerced against the schema. */
+  buildPayload(model, { params, prompt }, schema) {
+    const input = withPrompt(buildApiBody(params || {}, schema), prompt);
+    return { payload: input, input };
+  },
+
   async submit(env, model, body) {
     const key = this.apiKey(env);
     if (!key) return { ok: false, status: 500, error: 'WAVESPEED_API_KEY not configured' };
@@ -56,12 +63,12 @@ export const wavespeed = {
     return { ok: true, status: res.status, jobId: String(payload.id), data };
   },
 
-  async poll(env, jobId) {
+  async poll(env, jobId, { signal } = {}) {
     const key = this.apiKey(env);
     if (!key) return { ok: false, status: 'failed', outputs: [], error: 'WAVESPEED_API_KEY not configured', raw: null };
     let res;
     try {
-      res = await fetch(`${this.baseUrl(env)}/predictions/${encodeURIComponent(jobId)}/result`, { headers: { Authorization: `Bearer ${key}` } });
+      res = await fetch(`${this.baseUrl(env)}/predictions/${encodeURIComponent(jobId)}/result`, { headers: { Authorization: `Bearer ${key}` }, signal });
     } catch (e) {
       return { ok: false, status: 'processing', outputs: [], error: `Network error: ${String((e && e.message) || e)}`.slice(0, 300), raw: null, retryable: true };
     }

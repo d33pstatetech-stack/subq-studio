@@ -159,7 +159,7 @@ class QueueStore {
   /** Resume at the first incomplete stage — never re-submit a stage that succeeded. */
   retry(id: string) {
     const item = this.live(id)
-    if (!item) return
+    if (!item || item.status === 'pending' || item.status === 'running' || this.controllers.has(id)) return
     this.canceled.delete(id)
     this.update(id, { status: 'pending', error: null, stageStatus: null })
     void this.pump()

@@ -50,6 +50,9 @@ HEALTH=$(curl -s "$BASE/api/health") || fail health
 echo "$HEALTH"
 has '"status":"ok"' "$HEALTH" "health reports ok"
 
+SCHEDULED=$(curl -fsS "$BASE/cdn-cgi/local/scheduled?format=json") || fail "local scheduled invocation"
+has '"outcome"[[:space:]]*:[[:space:]]*"ok"' "$SCHEDULED" "scheduled Worker queries local D1"
+
 echo "== providers =="
 PROV=$(curl -s "$BASE/api/providers")
 has '"id":"muapi"' "$PROV" "provider muapi"

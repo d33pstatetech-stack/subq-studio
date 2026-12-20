@@ -264,7 +264,11 @@ export default function ParamForm({ schema, params, onChange, provider, showProm
         return <BooleanField key={name} name={name} label={label} spec={spec} value={v} onChange={(x) => onChange(name, x)} error={error} />
       case 'range': {
         const bounds = sliderBounds(name, spec)
-        if (!bounds) break
+        if (!bounds) return (
+          <Field key={name} label={label} required={spec.required} error={error} description={spec.description}>
+            <Input type="number" min={spec.min} max={spec.max} value={String(v)} onChange={(e) => onChange(name, e.target.value)} />
+          </Field>
+        )
         const num = Number(v === '' ? bounds.min : v)
         return (
           <Field key={name} label={label} hint={String(num)} error={error} description={spec.description}>

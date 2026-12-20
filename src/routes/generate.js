@@ -12,63 +12,37 @@
  * copy-pasted three times: auth, HF URL rewriting, history writes and the
  * archive pipeline.
  */
-import { json, readJson, bg, updateRun, archiveUrl, safeDecode } from '../lib/http.js';
-import { getProvider, normalizeRunStatus, TERMINAL } from '../lib/providers.js';
-import { buildApiBody, withPrompt } from '../lib/params.js';
+import { json, readJson, bg, updateRun, safeDecode } from '../lib/http.js';
+import { getProvider } from '../lib/providers.js';
+import { isTerminal, normalizeRunStatus } from '../lib/status.js';
 import { insertRunWithCost, numericUsd, resolveRunCost } from '../lib/history.js';
+import { archiveOutputs, storedRun, storedList, recordTerminalRun } from '../lib/run-archive.js';
 
 /** Rewrite HF weight URLs to this Worker's proxy for allowlisted repos. */
 function rewriteHfUrls(body, env, request) {
   const allow = String(env.HF_PROXY_REPO_ALLOWLIST || '').split(',').map((s) => s.trim()).filter(Boolean);
   if (!env.HUGGINGFACE_API_KEY || !allow.length) return body;
   const allowed = (repo) => allow.some((entry) => entry === repo || (entry.endsWith('/*') && repo.startsWith(entry.slice(0, -1))));
-  try {
-    const str = JSON.stringify(body);
-    if (!/huggingface\.co\/[^"']*\/resolve\//.test(str)) return body;
-    const base = (env.HF_PROXY_BASE_URL || new URL(request.url).origin).replace(/\/$/, '');
-    const proxied = str.replace(
-      /https?:\/\/huggingface\.co\/([A-Za-z0-9._-]+\/[A-Za-z0-9._-]+)\/resolve\/[^/]+\/([^"?]+)/g,
-      (m, repo, file) => (allowed(repo) ? `${base}/api/hf/file?repo=${encodeURIComponent(repo)}&file=${encodeURIComponent(file)}` : m),
-    );
-    return proxied === str ? body : JSON.parse(proxied);
-  } catch {
-    return body;
-  }
+  const base = (env.HF_PROXY_BASE_URL || new URL(request.url).origin).replace(/\/$/, '');
+  return JSON.parse(JSON.stringify(body, (_, value) => {
+    if (typeof value !== 'string') return value;
+    const match = /^https?:\/\/huggingface\.co\/([A-Za-z0-9._-]+\/[A-Za-z0-9._-]+)\/resolve\/([^/?#]+)\/([^?#]+)(?:[?#].*)?$/.exec(value);
+    if (!match || !allowed(match[1])) return value;
+    // Forward the pinned revision and decode each filename segment once so
+    // the proxy can apply its path checks before re-encoding the upstream URL.
+    const [, repo, encodedRef, encodedFile] = match;
+    const ref = safeDecode(encodedRef);
+    const segments = encodedFile.split('/').map(safeDecode);
+    if (ref === null || segments.some((segment) => segment === null || segment.includes('/'))) return value;
+    const query = new URLSearchParams({ repo, ref, file: segments.join('/') });
+    return `${base}/api/hf/file?${query}`;
+  }));
 }
 
 async function modelRow(env, provider, modelId) {
   try {
     return await env.DB.prepare('SELECT * FROM models WHERE provider = ? AND id = ?').bind(provider, modelId).first();
   } catch { return null; }
-}
-
-async function archiveOutputs(env, provider, model, jobId, urls, allUrls = urls, oldKeys = []) {
-  const saved = [], errors = [], keys = [...oldKeys];
-  for (const [i, url] of urls.entries()) {
-    const slot = allUrls[i] === url ? i : allUrls.indexOf(url);
-    if (slot < 0) { errors.push({ url, error: 'Not an output of this job' }); continue; }
-    try {
-      const key = keys[slot];
-      const existing = key ? await env.MEDIA.head(key) : null;
-      const asset = existing?.size ? { key, size: existing.size, contentType: existing.httpMetadata?.contentType } :
-        await archiveUrl(env, { url, provider, model, jobId, index: slot });
-      saved.push({ ...asset, index: i });
-      keys[slot] = asset.key;
-    } catch (e) {
-      errors.push({ url, error: String(e?.message || e).slice(0, 200) });
-    }
-  }
-  if (jobId && saved.length) await updateRun(env, provider, jobId, { r2_keys: keys }, { respectTerminal: true });
-  return { saved, errors, archived: saved.length > 0 };
-}
-
-function storedList(value) {
-  try { const list = JSON.parse(value || '[]'); return Array.isArray(list) ? list : []; } catch { return []; }
-}
-
-function storedRun(env, provider, job) {
-  return env.DB.prepare('SELECT model, output_urls_json, r2_keys_json FROM runs WHERE provider = ? AND external_job_id = ? ORDER BY id DESC LIMIT 1')
-    .bind(provider, job).first();
 }
 
 async function schemaRow(env, provider, modelId) {
@@ -92,20 +66,20 @@ export async function handleGeneration(request, env, path, url, ctx) {
     if (!model) return json({ error: 'Model not found in catalog' }, 404);
     const schema = await schemaRow(env, provider.id, modelId);
 
-    // One body for every provider: coerced against the model schema, prompt
-    // merged in, private HF weights proxied. The adapter wraps it (Replicate
-    // sends {version|model, input}), so what history records is what went out.
-    let apiBody = withPrompt(buildApiBody(body.params || {}, schema), body.prompt);
-    apiBody = rewriteHfUrls(apiBody, env, request);
+    // The adapter owns coercion and wire shape; the route applies the same
+    // HF proxy policy to both the wire payload and the logical history input.
+    const built = provider.buildPayload(model, { params: body.params, prompt: body.prompt }, schema);
+    const payload = rewriteHfUrls(built.payload, env, request);
+    const inputForHistory = built.input === built.payload ? payload : rewriteHfUrls(built.input, env, request);
 
     let res;
     try {
-      res = await provider.submit(env, model, apiBody, { preferWait: !!body.preferWait });
+      res = await provider.submit(env, model, payload, { preferWait: !!body.preferWait });
     } catch (e) {
       return json({ error: 'Network error', message: e.message }, 502);
     }
     if (!res.ok) {
-      return json({ error: `${provider.label} error (${res.status})`, message: res.error || 'unknown', status: res.status, data: res.data ?? null }, res.status >= 400 ? res.status : 502);
+      return json({ error: `${provider.label} error (${res.status})`, message: res.error || 'unknown', status: res.status, data: res.data ?? null }, res.status >= 400 && res.status < 600 ? res.status : 502);
     }
     const jobId = res.jobId || '';
     const status = normalizeRunStatus(res.data && res.data.status);
@@ -113,7 +87,7 @@ export async function handleGeneration(request, env, path, url, ctx) {
     if (jobId) {
       const enhancementId = parseInt(body.enhancementId, 10) || null;
       bg(ctx, insertRunWithCost(env, {
-        source_app: 'studio', provider: provider.id, model: modelId, input: apiBody,
+        source_app: 'studio', provider: provider.id, model: modelId, input: inputForHistory,
         enhancement_id: enhancementId, external_job_id: jobId,
         status, cost_hint: cost.hint,
       }, cost.usd));
@@ -146,18 +120,8 @@ export async function handleGeneration(request, env, path, url, ctx) {
       }
       // A terminal answer is always HTTP 200 — a dead job must reach the client
       // as `failed`, not as a thrown request it keeps retrying forever.
-      const terminal = TERMINAL.has(res.status);
-      if (terminal) {
-        bg(ctx, (async () => {
-          const outputs = res.outputs || [];
-          await updateRun(env, provider.id, id, { status: res.status, ...(outputs.length && { output_urls: outputs }) }, { respectTerminal: true });
-          if (res.status !== 'completed' || !outputs.length || !env.MEDIA) return;
-          const run = await storedRun(env, provider.id, id);
-          if (!run) return;
-          const result = await archiveOutputs(env, provider.id, run.model, id, outputs, outputs, storedList(run.r2_keys_json));
-          if (result.errors.length) console.warn('automatic archive incomplete', { provider: provider.id, job: id, errors: result.errors.map((x) => x.error) });
-        })());
-      }
+      const terminal = isTerminal(res.status);
+      if (terminal) bg(ctx, recordTerminalRun(env, provider.id, id, res));
       return json({
         status: res.status, outputs: res.outputs || [], error: res.error || '',
         provider: provider.id, requestId: id, detail: res.raw?.detail || null,
@@ -211,7 +175,8 @@ export async function handleGeneration(request, env, path, url, ctx) {
     if (typeof provider.estimate === 'function') {
       try {
         const schema = await schemaRow(env, provider.id, model.id);
-        const live = await provider.estimate(env, model, buildApiBody(body.params || {}, schema));
+        const { input } = provider.buildPayload(model, { params: body.params }, schema);
+        const live = await provider.estimate(env, model, input);
         const quoted = numericUsd(live?.data?.estimatedCost ?? live?.data?.cost);
         if (live?.ok && quoted !== null) return json({ ...live.data, estimatedCost: quoted, source: 'live' });
       } catch { /* fall back to the catalog price */ }

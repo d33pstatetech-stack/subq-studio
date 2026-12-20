@@ -1,10 +1,18 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { buildApiBody, normalizeLoraItems, withPrompt } from '../src/lib/params.js';
+import { buildApiBody, normalizeLoraItems, withPrompt, mediaInputParams } from '../src/lib/params.js';
 import { enhancementRejectReason, accumulateDelta, createAccumulator, buildEnhancerSystemPrompt } from '../src/lib/enhancer.js';
 import { resolveGuideKey, isExcludedModel } from '../src/lib/prompt-guides.js';
 import { normName } from '../src/lib/lora.js';
 import { normalizeMuapiCatalog, normalizeReplicateModel, normalizeWavespeedCatalog, replicateInputSchema } from '../src/lib/catalog.js';
+import { parseRange } from '../src/lib/http.js';
+import { muapi } from '../src/lib/providers/muapi.js';
+import { replicate } from '../src/lib/providers/replicate.js';
+import { wavespeed } from '../src/lib/providers/wavespeed.js';
+import { normalizeStatus } from '../src/lib/providers.js';
+import { handleGeneration } from '../src/routes/generate.js';
+import { handleMisc } from '../src/routes/misc.js';
+import { applyMigrations, createCtx, createEnv, req, withFetch } from './helpers/bindings.js';
 
 /* ── params ───────────────────────────────────────────────────────────── */
 
@@ -181,4 +189,150 @@ test('Replicate input schema reads components.schemas.Input', () => {
   assert.equal(params.num_outputs.max, 4);
   assert.equal(params.go_fast.type, 'boolean');
   assert.deepEqual(defaults, { num_outputs: 1, go_fast: true });
+});
+
+/* ── provider payload building ───────────────────────────────────────── */
+
+const SCHEMA = { prompt: { type: 'string', required: true }, steps: { type: 'number', default: 20 }, lora_list: { type: 'array' } };
+
+test('muapi.buildPayload coerces params and merges the prompt', () => {
+  const { payload, input } = muapi.buildPayload({ id: 'm1' }, { params: { steps: '28' }, prompt: 'a cat' }, SCHEMA);
+  assert.deepEqual(payload, { steps: 28, prompt: 'a cat' });
+  assert.equal(input, payload);
+});
+
+test('wavespeed.buildPayload matches the muapi contract', () => {
+  const { payload, input } = wavespeed.buildPayload({ id: 'w1' }, { params: { steps: '30' }, prompt: 'p' }, SCHEMA);
+  assert.deepEqual(payload, { steps: 30, prompt: 'p' });
+  assert.equal(input, payload);
+});
+
+test('replicate.buildPayload wraps coerced input in {version, input}', () => {
+  const model = { id: 'owner/repo', version_id: 'abc123' };
+  const { payload, input } = replicate.buildPayload(model, { params: { steps: '4', go_fast: 'true' }, prompt: 'p' }, { steps: { type: 'number' }, go_fast: { type: 'boolean' } });
+  assert.deepEqual(input, { steps: 4, go_fast: true, prompt: 'p' });
+  assert.deepEqual(payload, { version: 'abc123', input });
+});
+
+test('replicate.buildPayload omits the version for the model route', () => {
+  const { payload } = replicate.buildPayload({ id: 'owner/repo', version_id: null }, { params: {}, prompt: 'p' }, {});
+  assert.deepEqual(payload, { input: { prompt: 'p' } });
+});
+
+/* ── status + range contracts ────────────────────────────────────────── */
+
+test('normalizeStatus maps every provider vocabulary onto one contract', () => {
+  assert.equal(normalizeStatus('succeeded', { fail: ['failed'], done: ['succeeded'] }), 'completed');
+  assert.equal(normalizeStatus('completed'), 'completed');
+  assert.equal(normalizeStatus('success', { fail: [], done: [] }), 'completed');
+  assert.equal(normalizeStatus('cancelled', { fail: ['cancelled'], done: [] }), 'canceled');
+  assert.equal(normalizeStatus('failed'), 'failed');
+  assert.equal(normalizeStatus('starting'), 'queued');
+  assert.equal(normalizeStatus('processing'), 'processing');
+  assert.equal(normalizeStatus('weird-new-state'), 'processing');
+});
+
+test('provider polls forward an optional abort signal', async () => {
+  const env = { MUAPI_API_KEY: 'mu', REPLICATE_API_TOKEN: 'rep', WAVESPEED_API_KEY: 'wave' };
+  const { signal } = new AbortController();
+  const signals = [];
+  const restore = withFetch(async (_url, init) => {
+    signals.push(init.signal);
+    return Response.json({ status: 'processing' });
+  });
+  try {
+    for (const adapter of [muapi, replicate, wavespeed]) {
+      assert.equal((await adapter.poll(env, 'fixture', { signal })).status, 'processing');
+    }
+    assert.deepEqual(signals, [signal, signal, signal]);
+  } finally { restore(); }
+});
+
+test('parseRange handles full, open and suffix ranges and rejects bad ones', () => {
+  assert.deepEqual(parseRange('bytes=0-99', 1000), { start: 0, end: 99 });
+  assert.deepEqual(parseRange('bytes=500-', 1000), { start: 500, end: 999 });
+  assert.deepEqual(parseRange('bytes=-100', 1000), { start: 900, end: 999 });
+  assert.deepEqual(parseRange('bytes=0-5000', 1000), { start: 0, end: 999 });
+  assert.equal(parseRange('bytes=1000-', 1000), 'invalid');
+  assert.equal(parseRange('bytes=-0', 1000), 'invalid');
+  assert.equal(parseRange('bytes=', 1000), null);
+  assert.equal(parseRange(null, 1000), null);
+  assert.equal(parseRange('chunks=0-1', 1000), null);
+});
+
+/* ── media inputs (pipeline capability view) ─────────────────────────── */
+
+test('mediaInputParams finds media inputs and ignores flags and sizes', () => {
+  const params = mediaInputParams({
+    image_url: { type: 'string', format: 'uri' },
+    video_url: { type: 'string', format: 'uri' },
+    audio_url: { type: 'string' },
+    prompt: { type: 'string' },
+    steps: { type: 'number' },
+    hd: { type: 'boolean' },
+    image_size: { type: 'string' },
+  });
+  assert.deepEqual(params.map((p) => p.name), ['image_url', 'video_url', 'audio_url']);
+  assert.equal(params[0].kind, 'image');
+  assert.equal(params[1].kind, 'video');
+  assert.equal(params[2].kind, 'audio');
+});
+
+test('generate preserves the HF revision in both the provider payload and history', async () => {
+  const env = createEnv({ REPLICATE_API_TOKEN: 'rep-test', HUGGINGFACE_API_KEY: 'hf-test', HF_PROXY_REPO_ALLOWLIST: 'owner/weights' });
+  applyMigrations(env.DB);
+  await env.DB.prepare('INSERT INTO models (provider, id, name, version_id) VALUES (?, ?, ?, ?)')
+    .bind('replicate', 'owner/model', 'Model', 'ver-123').run();
+  const calls = [];
+  const restore = withFetch(async (url, init) => {
+    calls.push({ url, init });
+    return Response.json({ id: 'pred-hf' }, { status: 201 });
+  });
+  try {
+    const weights = 'https://huggingface.co/owner/weights/resolve/v1.2/weights/my%20lora.safetensors?download=true';
+    const request = req('/api/generate', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({
+      provider: 'replicate', modelId: 'owner/model', params: { lora_list: [weights] },
+    }) });
+    const url = new URL(request.url);
+    const ctx = createCtx();
+    assert.equal((await handleGeneration(request, env, url.pathname, url, ctx)).status, 200);
+    await ctx.settle();
+    assert.equal(calls.length, 1);
+    const { version, input } = JSON.parse(calls[0].init.body);
+    assert.equal(version, 'ver-123');
+    const proxy = new URL(input.lora_list[0].path);
+    assert.equal(proxy.pathname, '/api/hf/file');
+    assert.deepEqual(Object.fromEntries(proxy.searchParams), { repo: 'owner/weights', ref: 'v1.2', file: 'weights/my lora.safetensors' });
+    const row = await env.DB.prepare('SELECT input_json FROM runs WHERE external_job_id = ?').bind('pred-hf').first();
+    assert.deepEqual(JSON.parse(row.input_json), input);
+  } finally { restore(); }
+});
+
+test('HF proxy forwards validated revisions, preserves path checks, and keeps private caching', async () => {
+  const env = { HUGGINGFACE_API_KEY: 'hf-test', HF_PROXY_REPO_ALLOWLIST: 'owner/*' };
+  const fetched = [];
+  const restore = withFetch(async (url, init) => {
+    fetched.push(String(url));
+    assert.equal(init.headers.Authorization, 'Bearer hf-test');
+    return new Response('weight data');
+  });
+  const proxy = (params) => {
+    const request = req(`/api/hf/file?${new URLSearchParams({ repo: 'owner/weights', file: 'weights/my lora.safetensors', ...params })}`);
+    const url = new URL(request.url);
+    return handleMisc(request, env, url.pathname, url);
+  };
+  try {
+    const pinned = await proxy({ ref: 'v1.2' });
+    assert.equal(pinned.status, 200);
+    assert.equal(pinned.headers.get('Cache-Control'), 'private, max-age=3600');
+    assert.equal((await proxy({})).status, 200);
+    assert.equal((await proxy({ ref: 'release/v1' })).status, 400);
+    assert.equal((await proxy({ ref: '..' })).status, 400);
+    assert.equal((await proxy({ file: 'dir/../weights' })).status, 400);
+    assert.equal((await proxy({ repo: 'other/weights' })).status, 403);
+    assert.deepEqual(fetched, [
+      'https://huggingface.co/owner/weights/resolve/v1.2/weights/my%20lora.safetensors',
+      'https://huggingface.co/owner/weights/resolve/main/weights/my%20lora.safetensors',
+    ]);
+  } finally { restore(); }
 });

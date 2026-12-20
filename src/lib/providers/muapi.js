@@ -8,7 +8,8 @@
  * Errors nest, e.g. detail = { error: { code, message } }. They are flattened
  * here once instead of in every route.
  */
-import { normalizeStatus, upstreamFailure } from '../providers.js';
+import { normalizeStatus, upstreamFailure } from '../status.js';
+import { buildApiBody, withPrompt } from '../params.js';
 import { normalizeMuapiCatalog } from '../catalog.js';
 import { baseUrl as envBase, joinEndpoint } from '../util.js';
 
@@ -122,6 +123,12 @@ export const muapi = {
   /** A stored catalog endpoint resolved against the configured base. */
   endpointUrl(env, endpoint) { return joinEndpoint(this.baseUrl(env), endpoint); },
 
+  /** Params object with the prompt merged in, coerced against the schema. */
+  buildPayload(model, { params, prompt }, schema) {
+    const input = withPrompt(buildApiBody(params || {}, schema), prompt);
+    return { payload: input, input };
+  },
+
   async submit(env, model, body) {
     const key = this.apiKey(env);
     if (!key) return { ok: false, status: 500, error: 'MUAPI_API_KEY not configured' };
@@ -141,12 +148,12 @@ export const muapi = {
     return { ok: true, status: res.status, jobId: data && data.request_id ? String(data.request_id) : '', data };
   },
 
-  async poll(env, jobId) {
+  async poll(env, jobId, { signal } = {}) {
     const key = this.apiKey(env);
     if (!key) return { ok: false, status: 'failed', outputs: [], error: 'MUAPI_API_KEY not configured', raw: null };
     let res;
     try {
-      res = await fetch(`${this.baseUrl(env)}/predictions/${encodeURIComponent(jobId)}/result`, { headers: { 'x-api-key': key } });
+      res = await fetch(`${this.baseUrl(env)}/predictions/${encodeURIComponent(jobId)}/result`, { headers: { 'x-api-key': key }, signal });
     } catch (e) {
       // The poll itself failed (DNS, TLS, timeout): still unresolved, so the
       // client may retry — but it now sees a readable reason.

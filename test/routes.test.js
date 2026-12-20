@@ -127,6 +127,42 @@ test('terminal polls archive partial outputs and later recover the missing slot 
   } finally { restore(); }
 });
 
+test('scheduled checks archive an unfinished submission without a browser poll and skip it once saved', async () => {
+  const env = openEnv({ MUAPI_API_KEY: 'fixture' });
+  await seedModel(env, { provider: 'muapi', id: 'test' });
+  const output = 'https://assets.example.com/scheduled.png';
+  let polls = 0;
+  let downloads = 0;
+  const restore = withFetch(async (url) => {
+    if (url === output) {
+      downloads++;
+      return new Response('saved by schedule', { headers: { 'Content-Type': 'image/png' } });
+    }
+    if (url.endsWith('/predictions/job-scheduled/result')) {
+      polls++;
+      return Response.json({ status: 'completed', outputs: [output] });
+    }
+    return Response.json({ request_id: 'job-scheduled', status: 'processing' });
+  });
+  try {
+    const submit = await call(env, '/api/generate', postJson({ provider: 'muapi', modelId: 'test', prompt: 'fixture' }));
+    assert.equal((await submit.json()).requestId, 'job-scheduled');
+    const tick = () => worker.scheduled({ cron: '* * * * *' }, env, createCtx());
+    await Promise.all([tick(), tick()]);
+    const history = await call(env, '/api/history/runs?provider=muapi&external_job_id=job-scheduled');
+    const [run] = (await history.json()).runs;
+    assert.equal(run.status, 'completed');
+    const [key] = JSON.parse(run.r2_keys_json);
+    const read = await call(env, `/api/storage/file?key=${encodeURIComponent(key)}`);
+    assert.equal(await read.text(), 'saved by schedule');
+    // Simulate the next due window without waiting a minute in the test.
+    await env.DB.prepare('UPDATE runs SET next_archive_check_at = NULL WHERE external_job_id = ?').bind('job-scheduled').run();
+    await tick();
+    assert.equal(polls, 1);
+    assert.equal(downloads, 1);
+  } finally { restore(); }
+});
+
 test('a dead upstream job polls as failed with a readable error, over HTTP 200', async () => {
   const env = openEnv({ REPLICATE_API_TOKEN: 'r8_test', WAVESPEED_API_KEY: 'wsk_test', MUAPI_API_KEY: 'k' });
   const restore = withFetch(async (url) => new Response(JSON.stringify({ detail: 'Not found' }), { status: 404, headers: { 'Content-Type': 'application/json' } }));
@@ -380,9 +416,9 @@ test('Replicate keeps the previous catalog after a failed collection and priorit
 
 test('the migration runner applies every numbered file once and reports drift', async () => {
   const files = listMigrations();
-  assert.deepEqual(files.map((f) => f.filename), ['0001_init.sql', '0002_cost_and_sync_state.sql', '0003_aznten_library.sql']);
+  assert.deepEqual(files.map((f) => f.filename), ['0001_init.sql', '0002_cost_and_sync_state.sql', '0003_aznten_library.sql', '0004_scheduled_archival.sql']);
   const plan = planMigrations(files, new Map([[files[0].filename, 'not-the-checksum']]));
-  assert.deepEqual(plan.pending.map((f) => f.filename), ['0002_cost_and_sync_state.sql', '0003_aznten_library.sql']);
+  assert.deepEqual(plan.pending.map((f) => f.filename), ['0002_cost_and_sync_state.sql', '0003_aznten_library.sql', '0004_scheduled_archival.sql']);
   assert.deepEqual(plan.drifted.map((f) => f.filename), ['0001_init.sql']);
 
   const d1 = createEnv().DB;
@@ -395,8 +431,8 @@ test('the migration runner applies every numbered file once and reports drift', 
     async applyFile(f) { d1._db.exec(f.sql); },
   };
   const first = await runMigrations(io);
-  assert.deepEqual(first.applied, ['0001_init.sql', '0002_cost_and_sync_state.sql', '0003_aznten_library.sql']);
+  assert.deepEqual(first.applied, ['0001_init.sql', '0002_cost_and_sync_state.sql', '0003_aznten_library.sql', '0004_scheduled_archival.sql']);
   const second = await runMigrations(io);
   assert.deepEqual(second.applied, []);
-  assert.deepEqual(second.skipped, ['0001_init.sql', '0002_cost_and_sync_state.sql', '0003_aznten_library.sql']);
+  assert.deepEqual(second.skipped, ['0001_init.sql', '0002_cost_and_sync_state.sql', '0003_aznten_library.sql', '0004_scheduled_archival.sql']);
 });

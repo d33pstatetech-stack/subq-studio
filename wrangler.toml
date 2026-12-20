@@ -33,6 +33,10 @@ migrations_dir = "migrations"
 binding = "MEDIA"
 bucket_name = "subq-studio-assets"
 
+# Archive paid jobs even when no browser remains to poll them.
+[triggers]
+crons = ["* * * * *"]
+
 [observability]
 enabled = true
 # Sample 100% of invocations: this is a single-operator console, not a fleet.

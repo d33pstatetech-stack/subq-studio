@@ -24,6 +24,7 @@
 import { json, withCors, withSecurityHeaders } from './lib/http.js';
 import { authenticate } from './lib/access.js';
 import { getProvider } from './lib/providers.js';
+import { reconcileRuns } from './lib/reconcile.js';
 import { handleCatalog } from './routes/catalog.js';
 import { handleGeneration } from './routes/generate.js';
 import { handleHistory } from './routes/history.js';
@@ -60,6 +61,10 @@ function finish(res, request, env) {
 }
 
 export default {
+  async scheduled(_event, env) {
+    await reconcileRuns(env);
+  },
+
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
     const path = url.pathname;

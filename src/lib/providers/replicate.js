@@ -8,7 +8,8 @@
  * Replicate deletes outputs roughly an hour after generation, which is why the
  * archiver exists: every terminal run is streamed into R2.
  */
-import { normalizeStatus, upstreamFailure } from '../providers.js';
+import { normalizeStatus, upstreamFailure } from '../status.js';
+import { buildApiBody, withPrompt } from '../params.js';
 import { normalizeReplicateModel } from '../catalog.js';
 import { baseUrl as envBase, clampInt, mapLimit } from '../util.js';
 
@@ -39,23 +40,19 @@ export const replicate = {
   /** REPLICATE_BASE_URL overrides the hard-coded upstream (proxy / staging). */
   baseUrl(env) { return envBase(env, 'REPLICATE_BASE_URL', BASE); },
 
-  /**
-   * `body` is the coerced parameter object (the prompt already merged in).
-   * The adapter owns the wire shape: a versioned model posts {version, input}
-   * to /predictions, an official model without a version posts {input} to
-   * /models/{owner}/{name}/predictions.
-   */
-  async submit(env, model, body, { preferWait = false } = {}) {
+  buildPayload(model, { params, prompt }, schema) {
+    const input = withPrompt(buildApiBody(params || {}, schema), prompt);
+    const version = model && model.version_id ? String(model.version_id) : '';
+    return { payload: version ? { version, input } : { input }, input };
+  },
+
+  /** Versioned models use /predictions; official models use their model route. */
+  async submit(env, model, payload, { preferWait = false } = {}) {
     const key = this.apiKey(env);
     if (!key) return { ok: false, status: 500, error: 'REPLICATE_API_TOKEN not configured' };
     const base = this.baseUrl(env);
-    const input = body && typeof body === 'object' ? body : {};
     let url = `${base}/predictions`;
-    let payload = { input };
-    const version = model && model.version_id ? String(model.version_id) : '';
-    if (version) {
-      payload = { version, input };
-    } else if (model && model.id && /^[^/]+\/[^/:]+$/.test(model.id)) {
+    if (!payload.version && model && model.id && /^[^/]+\/[^/:]+$/.test(model.id)) {
       url = `${base}/models/${model.id}/predictions`;
     }
     const headers = { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' };
@@ -71,12 +68,12 @@ export const replicate = {
     return { ok: true, status: res.status, jobId: data && data.id ? String(data.id) : '', data };
   },
 
-  async poll(env, jobId) {
+  async poll(env, jobId, { signal } = {}) {
     const key = this.apiKey(env);
     if (!key) return { ok: false, status: 'failed', outputs: [], error: 'REPLICATE_API_TOKEN not configured', raw: null };
     let res;
     try {
-      res = await fetch(`${this.baseUrl(env)}/predictions/${encodeURIComponent(jobId)}`, { headers: { Authorization: `Bearer ${key}` } });
+      res = await fetch(`${this.baseUrl(env)}/predictions/${encodeURIComponent(jobId)}`, { headers: { Authorization: `Bearer ${key}` }, signal });
     } catch (e) {
       return { ok: false, status: 'processing', outputs: [], error: `Network error: ${String((e && e.message) || e)}`.slice(0, 300), raw: null, retryable: true };
     }

@@ -150,7 +150,10 @@ export async function updateRun(env, provider, jobId, patch, opts = {}) {
     if (!sets.length) return;
     sets.push(`updated_at = datetime('now')`);
     const where = ['provider = ?', 'external_job_id = ?'];
-    if (opts.respectTerminal) where.push("status NOT IN ('failed', 'canceled')");
+    if (opts.respectTerminal) {
+      where.push("status NOT IN ('failed', 'canceled')");
+      if (patch.status === 'failed' || patch.status === 'canceled') where.push("status <> 'completed'");
+    }
     await env.DB.prepare(`UPDATE runs SET ${sets.join(', ')} WHERE ${where.join(' AND ')}`).bind(...vals, provider, jobId).run();
   } catch (e) { console.error('run update failed', e); }
 }

@@ -89,14 +89,13 @@ export function versionGap(a: string | null, b: string | null): boolean {
 
 /**
  * Classify one LoRA against one model for one provider.
- * `confirmed` is the baked per-provider confirmed list (model ids and lora ids).
+ *
+ * Verified pairs come from the central verification list installed with
+ * `setCentralVerified`; everything else is a heuristic. (There used to be a
+ * fourth `confirmed` argument for a baked per-provider list that was always
+ * empty — evidence is derived from real runs, never from a hard-coded list.)
  */
-export function tierFor(
-  model: any,
-  lora: any,
-  app: App,
-  confirmed: { model: string; loras: string[]; apps: App[] }[] = [],
-): Tier {
+export function tierFor(model: any, lora: any, app: App): Tier {
   if (!model || !lora) return null
   const mId = String(model.id || '')
   const lId = String(lora.id || lora.repo || lora.name || '')
@@ -110,17 +109,7 @@ export function tierFor(
       for (const k of centralVerified) if (k.startsWith(normName(mId) + '|') && k.includes(n)) return 'verified'
     }
   }
-  // 2. baked confirmed runs for this provider
-  for (const row of confirmed) {
-    if (!row.apps.includes(app)) continue
-    if (normName(row.model) !== normName(mId)) continue
-    if (row.loras.some((x) => normName(x) === normName(lId))) return 'verified'
-    if (/^civitai:/i.test(lId)) {
-      const n = lId.replace(/^civitai:/i, '')
-      if (row.loras.some((x) => x.includes(n))) return 'verified'
-    }
-  }
-  // 3. heuristics
+  // 2. heuristics
   const mFam = modelFamily(model)
   const lFam = familyOf(String(lora.base_model || '')) || familyOf(lora.name || '')
   const mVideo = modelIsVideo(model)
@@ -132,32 +121,13 @@ export function tierFor(
   return mFam && lFam ? 'likely' : 'likely'
 }
 
-/** The text to insert into a LoRA field for a provider. */
+/** The adapter reference to write into the model's LoRA parameter for a provider. */
 export function insertFormat(app: App, entry: any): { format: string; value: string; note: string } | null {
-  const repo = repoOf(entry)
+  const explicit = String(entry?.formats?.[app] || entry?.[`file_url_${app}`] || '').trim()
+  if (explicit) return { format: 'provider', value: explicit, note: `Saved reference for ${appLabel(app)}.` }
   const fileUrl = String(entry?.file_url || entry?.resolved_url || '').trim()
-  const isCivitai = /civitai/i.test(repo) || /civitai/i.test(String(entry?.repo_url || ''))
-  const isHfRepo = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/.test(repo)
-
-  if (app === 'replicate') {
-    if (fileUrl) return { format: 'file-url', value: fileUrl, note: 'Replicate needs a direct file URL. Verified working.' }
-    if (isCivitai) return { format: 'file-url', value: repo, note: 'Replicate needs the CivitAI download URL, not the model page. Resolve it first.' }
-    if (isHfRepo) return { format: 'file-url', value: `https://huggingface.co/${repo}/resolve/main/UNKNOWN.safetensors`, note: 'Replicate needs a full file URL. Replace UNKNOWN.safetensors with the real filename.' }
-    return null
-  }
-  if (isHfRepo) return { format: 'repo', value: repo, note: `Verified working on ${appLabel(app)} for public HuggingFace repos.` }
-  if (fileUrl) return { format: 'file-url', value: fileUrl, note: `Verified working on ${appLabel(app)} as a direct file URL.` }
-  if (repo) return { format: 'file-url', value: repo, note: 'A model page is not a weight file. Resolve it first so a download URL is available.' }
-  return null
-}
-
-function repoOf(entry: any): string {
-  const u = String(entry?.repo_url || entry?.file_url || '')
-  if (u) {
-    if (/civitai/i.test(u) && /\/api\/download\//i.test(u)) return u
-    return u.replace(/^https?:\/\//, '').replace(/\/+$/, '')
-  }
-  return String(entry?.id || '').replace(/^civitai:/, '')
+  if (!fileUrl) return null
+  return { format: 'file-url', value: fileUrl, note: 'Direct weight file. Check that this model supports the LoRA’s base model.' }
 }
 
 export function appLabel(app: App): string {

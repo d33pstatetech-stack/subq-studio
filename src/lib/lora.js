@@ -217,11 +217,43 @@ async function evAll(hdb, sql) {
   }
 }
 
-export async function buildLoraEvidence(hdb) {
-  const [lib, cus, runs] = await Promise.all([
+async function evAllBound(hdb, sql, params = []) {
+  try {
+    const r = await hdb.prepare(sql).bind(...params).all();
+    return r.results || [];
+  } catch (e) {
+    if (/no such (table|column)/i.test(String((e && e.message) || e))) return [];
+    throw e;
+  }
+}
+
+async function evFirst(hdb, sql) {
+  try {
+    return await hdb.prepare(sql).first();
+  } catch (e) {
+    if (/no such (table|column)/i.test(String((e && e.message) || e))) return null;
+    throw e;
+  }
+}
+
+/**
+ * Evidence is derived from every 4★+ run, which used to mean loading the whole
+ * set into a Worker. It is now paged (only rows that actually carry a LoRA
+ * reference are fetched), hard-capped, and cached per isolate for a moment.
+ */
+const EVIDENCE_PAGE = 200;
+const EVIDENCE_MAX_RUNS = 5000;
+const EVIDENCE_TTL_MS = 30 * 1000;
+const _evidenceCache = new WeakMap(); // D1 binding -> { at, value }
+
+export async function buildLoraEvidence(hdb, opts = {}) {
+  const cached = _evidenceCache.get(hdb);
+  if (!opts.fresh && cached && Date.now() - cached.at < EVIDENCE_TTL_MS) return cached.value;
+
+  const [lib, cus, ratedRow] = await Promise.all([
     evAll(hdb, 'SELECT id, repo, file, file_url, file_url_muapi, file_url_replicate, file_url_wavespeed FROM lora_library'),
     evAll(hdb, 'SELECT id, source, repo, file, repo_url, file_url FROM custom_loras'),
-    evAll(hdb, 'SELECT model, loras_json, rating, status, output_urls_json, r2_keys_json FROM runs WHERE rating >= 4'),
+    evFirst(hdb, 'SELECT COUNT(*) AS c FROM runs WHERE rating >= 4'),
   ]);
   const alias = new Map();
   const claim = (key, id) => {
@@ -249,35 +281,51 @@ export async function buildLoraEvidence(hdb) {
     if (modelNorm) b.models.add(modelNorm);
     map.set(key, b);
   };
-  let scanned = 0, produced = 0, withLora = 0, refs = 0, refsResolved = 0;
-  for (const r of runs) {
-    scanned += 1;
-    if (!(Number(r.rating) >= 4)) continue;
-    if (!r.loras_json || r.loras_json === '{}' || r.loras_json === 'null') continue;
-    withLora += 1;
-    if (!evHasOutput(r) || !evIsFinished(r.status)) continue;
-    produced += 1;
-    let blob = null;
-    try { blob = JSON.parse(r.loras_json); } catch { blob = null; }
-    if (!blob) continue;
-    const strings = evRefStrings(blob);
-    if (!strings.length) continue;
-    const modelId = evModelId(r.model);
-    const modelNorm = normName(modelId);
-    const modelLeaf = evModelLeaf(modelId);
-    const ids = new Set();
-    for (const ref of strings) {
-      refs += 1;
-      const hit = evRefKeys(ref).map((k) => alias.get(k)).find((x) => x != null);
-      if (hit) { ids.add(hit); refsResolved += 1; }
+  let scanned = Number(ratedRow && ratedRow.c) || 0;
+  let withLora = 0, produced = 0, refs = 0, refsResolved = 0;
+  let offset = 0;
+  let truncated = false;
+  for (;;) {
+    const page = await evAllBound(
+      hdb,
+      `SELECT id, model, loras_json, rating, status, output_urls_json, r2_keys_json
+         FROM runs
+        WHERE rating >= 4 AND loras_json IS NOT NULL AND loras_json NOT IN ('{}', 'null', '[]', '')
+        ORDER BY id DESC LIMIT ? OFFSET ?`,
+      [EVIDENCE_PAGE, offset],
+    );
+    if (!page.length) break;
+    for (const r of page) {
+      if (withLora >= EVIDENCE_MAX_RUNS) { truncated = true; break; }
+      withLora += 1;
+      if (!(Number(r.rating) >= 4)) continue;
+      if (!evHasOutput(r) || !evIsFinished(r.status)) continue;
+      produced += 1;
+      let blob = null;
+      try { blob = JSON.parse(r.loras_json); } catch { blob = null; }
+      if (!blob) continue;
+      const strings = evRefStrings(blob);
+      if (!strings.length) continue;
+      const modelId = evModelId(r.model);
+      const modelNorm = normName(modelId);
+      const modelLeaf = evModelLeaf(modelId);
+      const ids = new Set();
+      for (const ref of strings) {
+        refs += 1;
+        const hit = evRefKeys(ref).map((k) => alias.get(k)).find((x) => x != null);
+        if (hit) { ids.add(hit); refsResolved += 1; }
+      }
+      const solo = ids.size === 1;
+      for (const id of ids) {
+        const nid = normName(id);
+        if (!nid) continue;
+        bucket(exact, `${nid}\t${modelNorm}`, Number(r.rating), solo, modelNorm);
+        if (modelLeaf) bucket(leaf, `${nid}\t${modelLeaf}`, Number(r.rating), solo, modelNorm);
+      }
     }
-    const solo = ids.size === 1;
-    for (const id of ids) {
-      const nid = normName(id);
-      if (!nid) continue;
-      bucket(exact, `${nid}\t${modelNorm}`, Number(r.rating), solo, modelNorm);
-      if (modelLeaf) bucket(leaf, `${nid}\t${modelLeaf}`, Number(r.rating), solo, modelNorm);
-    }
+    if (truncated) break;
+    offset += page.length;
+    if (page.length < EVIDENCE_PAGE) break;
   }
   const pairs = [...exact.entries()].map(([key, b]) => {
     const [lora_id, model] = key.split('\t');
@@ -295,12 +343,15 @@ export async function buildLoraEvidence(hdb) {
       green: evIsGreen(b.runs, b.solo, b.sum / b.runs),
     };
   }).sort((a, b) => b.runs - a.runs || a.lora_id.localeCompare(b.lora_id));
-  return {
+  const value = {
     min_runs: EVIDENCE_MIN_RUNS, min_solo: EVIDENCE_MIN_SOLO, pairs, norm,
     scanned: {
       runs_rated_4_plus: scanned, runs_with_loras: withLora, runs_produced_output: produced,
       refs_seen: refs, refs_resolved: refsResolved,
       pairs: pairs.length, pairs_green: pairs.filter((p) => p.green).length,
+      truncated,
     },
   };
+  _evidenceCache.set(hdb, { at: Date.now(), value });
+  return value;
 }

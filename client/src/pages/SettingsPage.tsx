@@ -1,7 +1,9 @@
-import { useCallback, useEffect, useState } from 'react'
-import { fetchHealth, fetchLlmConfig, saveLlmConfig } from '../lib/api'
+import { useCallback, useEffect, useMemo, useState } from 'react'
+import { fetchHealth, fetchLlmConfig, saveLlmConfig, testLlmProvider, type LlmTestResult } from '../lib/api'
 import type { LlmConfig, LlmProvider } from '../lib/types'
-import { Badge, Button, Field, Input, Select, Spinner, useToast } from '../ui/primitives'
+import {
+  Badge, Banner, Button, Field, IconButton, Input, PageHeader, Select, Spinner, useConfirm, useToast,
+} from '../ui/primitives'
 import Icon from '../ui/Icon'
 
 const KNOWN = [
@@ -10,17 +12,49 @@ const KNOWN = [
   { provider: 'venice', apiKeyEnv: 'VENICE_API_KEY', baseUrl: 'https://api.venice.ai/api/v1' },
 ]
 
+function baseUrlError(v: string): string | null {
+  const value = v.trim()
+  if (!value) return 'Base URL is required'
+  let u: URL
+  try { u = new URL(value) } catch { return 'Must be a valid absolute URL' }
+  if (u.protocol !== 'https:') return 'Must use https://'
+  if (u.username || u.password) return 'Must not embed credentials'
+  if (u.search || u.hash) return 'Must not carry a query string or fragment'
+  return null
+}
+
 export default function SettingsPage() {
   const { toast } = useToast()
+  const confirm = useConfirm()
   const [config, setConfig] = useState<LlmConfig | null>(null)
+  const [savedJson, setSavedJson] = useState('')
   const [health, setHealth] = useState<any>(null)
   const [saving, setSaving] = useState(false)
+  const [addPreset, setAddPreset] = useState('openrouter')
+  const [testing, setTesting] = useState<number | null>(null)
+  const [testResults, setTestResults] = useState<Record<number, LlmTestResult>>({})
 
   const load = useCallback(() => {
-    fetchLlmConfig().then((r) => setConfig(r.config)).catch((e) => toast('Could not load LLM config', 'error', e.message))
+    fetchLlmConfig()
+      .then((r) => { setConfig(r.config); setSavedJson(JSON.stringify(r.config)); setTestResults({}) })
+      .catch((e) => toast('Could not load LLM config', 'error', e.message))
     fetchHealth().then(setHealth).catch(() => {})
   }, [toast])
   useEffect(load, [load])
+
+  const dirty = !!config && JSON.stringify(config) !== savedJson
+  const issues = useMemo(() => {
+    const out: Record<number, { baseUrl?: string; model?: string }> = {}
+    ;(config?.providers || []).forEach((p, i) => {
+      const row: { baseUrl?: string; model?: string } = {}
+      const base = baseUrlError(p.baseUrl || '')
+      if (base) row.baseUrl = base
+      if (!String(p.model || '').trim()) row.model = 'Model is required (e.g. vendor/model)'
+      if (Object.keys(row).length) out[i] = row
+    })
+    return out
+  }, [config])
+  const hasIssues = Object.keys(issues).length > 0
 
   function update(i: number, patch: Partial<LlmProvider>) {
     setConfig((c) => c && { ...c, providers: c.providers.map((p, j) => (j === i ? { ...p, ...patch } : p)) })
@@ -36,17 +70,32 @@ export default function SettingsPage() {
     })
   }
   function add() {
-    setConfig((c) => c && { ...c, providers: [...c.providers, { provider: 'openrouter', apiKeyEnv: 'OPENROUTER_API_KEY', baseUrl: 'https://openrouter.ai/api/v1', model: '', apiKey: '' }] })
+    const preset = KNOWN.find((k) => k.provider === addPreset) || KNOWN[1]
+    setConfig((c) => c && {
+      ...c,
+      providers: [...c.providers, { provider: preset.provider, apiKeyEnv: preset.apiKeyEnv, baseUrl: preset.baseUrl, model: '', apiKey: '' }],
+    })
   }
-  function remove(i: number) {
+  async function remove(i: number) {
+    if (!config) return
+    const p = config.providers[i]
+    if (config.providers.length <= 1) return
+    const ok = await confirm({
+      title: 'Remove this provider from the chain?',
+      description: `${p.provider || 'custom'} · ${p.model || 'unnamed model'} will no longer be tried by the enhancer.`,
+      confirmLabel: 'Remove',
+      destructive: true,
+    })
+    if (!ok) return
     setConfig((c) => c && c.providers.length > 1 ? { ...c, providers: c.providers.filter((_, j) => j !== i) } : c)
   }
   async function save() {
-    if (!config) return
+    if (!config || hasIssues) return
     setSaving(true)
     try {
       const r = await saveLlmConfig(config)
       setConfig(r.config)
+      setSavedJson(JSON.stringify(r.config))
       toast('Enhancer chain saved', 'success', `${r.config.providers.length} provider${r.config.providers.length > 1 ? 's' : ''}`)
     } catch (e) {
       toast('Save failed', 'error', (e as Error).message)
@@ -54,47 +103,94 @@ export default function SettingsPage() {
       setSaving(false)
     }
   }
+  async function test(i: number) {
+    if (!config) return
+    setTesting(i)
+    try {
+      const r = await testLlmProvider(i, config.providers[i])
+      setTestResults((m) => ({ ...m, [i]: r }))
+      if (r.ok) toast('Provider answered', 'success', `${r.actualModel || r.model} · ${r.latency_ms ?? '?'} ms`)
+      else toast('Provider test failed', 'error', r.error || 'No response')
+    } catch (e) {
+      const r = { ok: false, error: (e as Error).message }
+      setTestResults((m) => ({ ...m, [i]: r }))
+      toast('Provider test failed', 'error', r.error)
+    } finally {
+      setTesting(null)
+    }
+  }
 
   return (
     <div className="mx-auto flex w-full max-w-3xl flex-col gap-4">
+      <PageHeader icon="settings" title="Settings" description="Enhancer chain order, provider configuration and studio info." />
+
       <section className="panel flex flex-col gap-3 p-4">
-        <header className="flex items-center gap-2">
+        <header className="flex flex-wrap items-center gap-2">
           <span className="grid size-8 place-items-center rounded-lg bg-accent/15 text-accent-soft"><Icon name="sparkles" size={16} /></span>
-          <div>
+          <div className="min-w-0">
             <h2 className="text-h3 font-bold text-t1">Prompt enhancer chain</h2>
             <p className="text-micro text-t3">Tried top to bottom; the first provider that answers wins.</p>
           </div>
-          <Button size="sm" variant="primary" className="ml-auto" onClick={save} loading={saving} disabled={!config}>Save</Button>
+          <span className="ml-auto flex items-center gap-2">
+            {dirty ? <Badge tone="warn">Unsaved changes</Badge> : null}
+            <Button size="sm" variant="primary" onClick={save} loading={saving} disabled={!config || !dirty || hasIssues}>Save</Button>
+          </span>
         </header>
 
-        {!config ? <div className="grid place-items-center py-10"><Spinner /></div> : (
+        {hasIssues ? <Banner tone="warn" title="Fix the highlighted fields before saving." /> : null}
+
+        {!config ? (
+          <div className="grid place-items-center py-10" aria-busy="true"><Spinner /><span className="sr-only">Loading enhancer chain…</span></div>
+        ) : (
           <div className="flex flex-col gap-2.5">
-            {config.providers.map((p, i) => (
-              <div key={i} className="rounded-xl border border-line bg-s2 p-3">
-                <div className="mb-2 flex items-center gap-1.5">
-                  <Badge tone="accent">#{i + 1}</Badge>
-                  <Badge tone="neutral">{p.provider || 'custom'}</Badge>
-                  {p.apiKeyEnv ? <Badge tone="info" icon="key">{p.apiKeyEnv}</Badge> : null}
-                  <span className="ml-auto flex items-center gap-0.5">
-                    <button onClick={() => move(i, -1)} disabled={i === 0} className="rounded p-1 text-t3 hover:bg-s3 hover:text-t1 disabled:opacity-30" aria-label="Move up"><Icon name="chevronDown" size={13} className="rotate-180" /></button>
-                    <button onClick={() => move(i, 1)} disabled={i === config.providers.length - 1} className="rounded p-1 text-t3 hover:bg-s3 hover:text-t1 disabled:opacity-30" aria-label="Move down"><Icon name="chevronDown" size={13} /></button>
-                    <button onClick={() => remove(i)} disabled={config.providers.length === 1} className="rounded p-1 text-t3 hover:bg-s3 hover:text-crit disabled:opacity-30" aria-label="Remove"><Icon name="trash" size={13} /></button>
-                  </span>
+            {config.providers.map((p, i) => {
+              const rowIssues = issues[i] || {}
+              const result = testResults[i]
+              return (
+                <div key={i} className="rounded-xl border border-line bg-s2 p-3">
+                  <div className="mb-2 flex flex-wrap items-center gap-1.5">
+                    <Badge tone="accent">#{i + 1}</Badge>
+                    <Badge tone="neutral">{p.provider || 'custom'}</Badge>
+                    {p.apiKeyEnv ? <Badge tone="info" icon="key">{p.apiKeyEnv}</Badge> : null}
+                    <span className="ml-auto flex items-center gap-0.5">
+                      <Button size="sm" variant="secondary" onClick={() => test(i)} loading={testing === i} disabled={testing !== null}>
+                        <Icon name="bolt" size={12} /> Test
+                      </Button>
+                      <IconButton icon="chevronDown" label="Move up" className="rotate-180" onClick={() => move(i, -1)} disabled={i === 0} />
+                      <IconButton icon="chevronDown" label="Move down" onClick={() => move(i, 1)} disabled={i === config.providers.length - 1} />
+                      <IconButton icon="trash" label="Remove provider" className="hover:text-crit" onClick={() => remove(i)} disabled={config.providers.length === 1} />
+                    </span>
+                  </div>
+                  {result ? (
+                    <p role={result.ok ? 'status' : 'alert'}
+                      className={result.ok ? 'mb-2 text-micro text-pass' : 'mb-2 text-micro text-crit'}>
+                      {result.ok
+                        ? `Answered in ${result.latency_ms ?? '?'} ms as ${result.actualModel || result.model}: “${String(result.content || '').slice(0, 60)}”`
+                        : `Test failed: ${result.error || 'no response'}`}
+                    </p>
+                  ) : null}
+                  <div className="grid gap-2.5 sm:grid-cols-2">
+                    <Field label="Base URL" className="sm:col-span-2" error={rowIssues.baseUrl}>
+                      <Input value={p.baseUrl} onChange={(e) => update(i, { baseUrl: e.target.value })} className="font-mono text-micro" placeholder="https://openrouter.ai/api/v1" />
+                    </Field>
+                    <Field label="Model" error={rowIssues.model}>
+                      <Input value={p.model} onChange={(e) => update(i, { model: e.target.value })} className="font-mono text-micro" placeholder="vendor/model" />
+                    </Field>
+                    <Field label="API key" hint={p.apiKey === '***' ? 'stored' : 'optional override'}
+                      description={p.apiKeyEnv ? `Empty uses the ${p.apiKeyEnv} secret.` : 'Stored in the studio database.'}>
+                      <Input type="password" value={p.apiKey === '***' ? '' : p.apiKey} onChange={(e) => update(i, { apiKey: e.target.value })}
+                        placeholder={p.apiKey === '***' ? '•••••• (unchanged)' : 'paste a key'} className="font-mono text-micro" autoComplete="off" />
+                    </Field>
+                  </div>
                 </div>
-                <div className="grid gap-2 sm:grid-cols-2">
-                  <Field label="Base URL" className="sm:col-span-2">
-                    <Input value={p.baseUrl} onChange={(e) => update(i, { baseUrl: e.target.value })} className="font-mono text-micro" />
-                  </Field>
-                  <Field label="Model">
-                    <Input value={p.model} onChange={(e) => update(i, { model: e.target.value })} className="font-mono text-micro" placeholder="vendor/model" />
-                  </Field>
-                  <Field label="API key" hint={p.apiKey === '***' ? 'stored' : 'optional override'}>
-                    <Input type="password" value={p.apiKey === '***' ? '' : p.apiKey} onChange={(e) => update(i, { apiKey: e.target.value })} placeholder={p.apiKey === '***' ? '•••••• (unchanged)' : 'paste a key'} className="font-mono text-micro" />
-                  </Field>
-                </div>
-              </div>
-            ))}
-            <Button size="sm" variant="secondary" onClick={add}><Icon name="plus" size={13} /> Add provider</Button>
+              )
+            })}
+            <div className="flex flex-wrap items-center gap-2">
+              <Select value={addPreset} onChange={(e) => setAddPreset(e.target.value)} aria-label="Provider preset to add" className="h-9 w-auto text-micro">
+                {KNOWN.map((k) => <option key={k.provider} value={k.provider}>{k.provider}</option>)}
+              </Select>
+              <Button size="sm" variant="secondary" onClick={add}><Icon name="plus" size={13} /> Add provider</Button>
+            </div>
           </div>
         )}
       </section>
@@ -123,6 +219,10 @@ export default function SettingsPage() {
           subq studio consolidates the four previous apps into one Worker and one SPA: a single D1 database for
           catalog, history, LoRA library and enhancer state, and a single R2 bucket for every generated asset.
           Providers are adapters behind one generation contract.
+        </p>
+        <p className="text-micro text-t3">
+          LLM override keys entered above are stored in D1 (plain text) for a single-operator studio behind Cloudflare Access;
+          prefer the named Worker secrets.
         </p>
       </section>
     </div>

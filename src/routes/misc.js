@@ -5,14 +5,26 @@
  *   GET  /api/hf/file?repo=owner/repo&file=path  (allowlisted repos only)
  *   POST /api/judge      {state, questions, model?, timeoutMs?}
  *   POST /api/judge/log  {app, model, question, probability, elapsed_ms}
+ *
+ * Route handlers receive `(request, env, path, url, ctx, auth)`; `auth` is the
+ * result of src/lib/access.js#authenticate (see src/index.js).
  */
 import { json, readJson } from '../lib/http.js';
+import { authMode } from '../lib/access.js';
 
 const HF_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
 
 function hfRepoAllowed(env, repo) {
   const allow = String(env.HF_PROXY_REPO_ALLOWLIST || '').split(',').map((s) => s.trim()).filter(Boolean);
   return allow.some((entry) => entry === repo || (entry.endsWith('/*') && repo.startsWith(entry.slice(0, -1))));
+}
+
+/** A file path inside a repo: no absolute paths, no traversal, no query/fragment. */
+export function isSafeRepoFile(file) {
+  const f = String(file || '');
+  if (!f || f.length > 512) return false;
+  if (f.startsWith('/') || f.includes('\\') || /[?#]/.test(f)) return false;
+  return !f.split('/').some((seg) => seg === '' || seg === '.' || seg === '..');
 }
 
 function validateJudgeBody(body) {
@@ -33,8 +45,13 @@ function validateJudgeBody(body) {
   return null;
 }
 
-export async function handleMisc(request, env, path, url) {
+export async function handleMisc(request, env, path, url, ctx, auth) {
   if (path === '/api/health' && request.method === 'GET') {
+    const mode = authMode(env);
+    // Unauthenticated callers (uptime probes) get the shape, never the data.
+    if (!auth || !auth.ok) {
+      return json({ status: 'ok', auth: { mode, authenticated: false }, timestamp: new Date().toISOString() });
+    }
     let models = 0, syncedAt = null, runs = 0, enhancements = 0;
     try {
       const row = await env.DB.prepare('SELECT COUNT(*) AS c FROM models').first();
@@ -48,6 +65,7 @@ export async function handleMisc(request, env, path, url) {
     } catch { /* tables not migrated yet */ }
     return json({
       status: 'ok',
+      auth: { mode, authenticated: true, email: auth.email || '' },
       providers: {
         muapi: !!env.MUAPI_API_KEY,
         replicate: !!env.REPLICATE_API_TOKEN,
@@ -64,8 +82,10 @@ export async function handleMisc(request, env, path, url) {
     const repo = String(url.searchParams.get('repo') || '');
     const file = String(url.searchParams.get('file') || '');
     if (!/^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/.test(repo) || !file) return json({ error: 'repo and file required' }, 400);
+    if (!isSafeRepoFile(file)) return json({ error: 'file must be a relative path inside the repo' }, 400);
     if (!hfRepoAllowed(env, repo)) return json({ error: 'repo not allowlisted (HF_PROXY_REPO_ALLOWLIST)' }, 403);
-    const hfUrl = `https://huggingface.co/${repo}/resolve/main/${file}`;
+    const encoded = file.split('/').map((seg) => encodeURIComponent(seg)).join('/');
+    const hfUrl = `https://huggingface.co/${repo}/resolve/main/${encoded}`;
     const headers = { 'User-Agent': HF_UA };
     if (env.HUGGINGFACE_API_KEY) headers.Authorization = `Bearer ${env.HUGGINGFACE_API_KEY}`;
     const hfRes = await fetch(hfUrl, { headers });
@@ -76,8 +96,7 @@ export async function handleMisc(request, env, path, url) {
     return new Response(hfRes.body, {
       headers: {
         'Content-Type': hfRes.headers.get('Content-Type') || 'application/octet-stream',
-        'Cache-Control': 'public, max-age=3600',
-        'Access-Control-Allow-Origin': '*',
+        'Cache-Control': 'private, max-age=3600',
       },
     });
   }

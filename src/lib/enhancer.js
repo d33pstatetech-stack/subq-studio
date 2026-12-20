@@ -12,12 +12,19 @@
 import { insertEnhancement } from './http.js';
 
 // ─────────────────────────── LLM provider chain ───────────────────────────
+export const DEFAULT_LLM_BASE_URL = 'https://openrouter.ai/api/v1';
+
 export const DEFAULT_LLM_PROVIDERS = [
   { provider: 'explabs', apiKeyEnv: 'EXPLABS_API_KEY', baseUrl: 'https://api.experientiallabs.ai/v1', model: 'glm-5.3-flash-abliterated', apiKey: '' },
   { provider: 'openrouter', apiKeyEnv: 'OPENROUTER_API_KEY', baseUrl: 'https://openrouter.ai/api/v1', model: 'liquid/lfm-2.5-2.6b:free', apiKey: '' },
   { provider: 'openrouter', apiKeyEnv: 'OPENROUTER_API_KEY', baseUrl: 'https://openrouter.ai/api/v1', model: 'openrouter/free', apiKey: '' },
   { provider: 'venice', apiKeyEnv: 'VENICE_API_KEY', baseUrl: 'https://api.venice.ai/api/v1', model: 'venice-uncensored', apiKey: '' },
 ];
+
+/** Timeouts. A stalled upstream must never hold the Worker (or the browser) open. */
+export const CONNECT_TIMEOUT_MS = 20000;
+export const IDLE_TIMEOUT_MS = 20000;
+export const TOTAL_TIMEOUT_MS = 120000;
 
 /**
  * Resolution order:
@@ -49,25 +56,44 @@ export function redactLLMConfig(cfg) {
   return { providers: (cfg.providers || []).map((p) => ({ ...p, apiKey: p.apiKey ? '***' : '' })) };
 }
 
+/** null when the base URL is usable, otherwise a readable reason. */
+export function validateLlmBaseUrl(raw) {
+  const value = String(raw || '').trim();
+  if (!value) return 'baseUrl is required';
+  let u;
+  try { u = new URL(value); } catch { return 'baseUrl must be a valid absolute URL'; }
+  if (u.protocol !== 'https:') return 'baseUrl must use https://';
+  if (u.username || u.password) return 'baseUrl must not embed credentials';
+  if (u.search || u.hash) return 'baseUrl must not carry a query string or fragment';
+  return null;
+}
+
+/**
+ * Persist the chain. Returns { providers (redacted), errors }.
+ * Keys are stored in D1 in plaintext — acceptable for a single-operator tool
+ * behind Cloudflare Access, and documented as such in the README.
+ */
 export async function saveLLMConfig(env, incoming) {
   const existing = await getLLMConfig(env);
+  const errors = [];
   const providers = (incoming.providers || []).map((p, i) => {
+    const baseUrl = String(p.baseUrl || DEFAULT_LLM_BASE_URL).trim().replace(/\/$/, '');
+    const invalid = validateLlmBaseUrl(baseUrl);
+    if (invalid) { errors.push(`providers[${i}]: ${invalid}`); return null; }
     let apiKey = String(p.apiKey || '').trim();
     if (apiKey === '***' && existing.providers[i]) apiKey = existing.providers[i].apiKey;
-    const out = {
-      baseUrl: String(p.baseUrl || 'https://openrouter.ai/api/v1').trim().replace(/\/$/, ''),
-      model: String(p.model || '').trim(),
-      apiKey,
-    };
+    const out = { baseUrl, model: String(p.model || '').trim(), apiKey };
     const named = String(p.apiKeyEnv || '').trim();
     if (/^[A-Z][A-Z0-9_]*$/.test(named)) out.apiKeyEnv = named;
     const label = String(p.provider || '').trim();
     if (label) out.provider = label;
     return out;
-  }).filter((p) => p.model);
+  }).filter(Boolean).filter((p) => p.model);
   const toSave = { providers };
-  await env.DB.prepare('INSERT OR REPLACE INTO llm_config (id, json, updated_at) VALUES (1, ?, datetime("now"))').bind(JSON.stringify(toSave)).run();
-  return redactLLMConfig(toSave);
+  if (!errors.length) {
+    await env.DB.prepare("INSERT OR REPLACE INTO llm_config (id, json, updated_at) VALUES (1, ?, datetime('now'))").bind(JSON.stringify(toSave)).run();
+  }
+  return { ...redactLLMConfig(toSave), errors };
 }
 
 // ─────────────────────────── Prompt templates ───────────────────────────
@@ -164,27 +190,143 @@ export function enhancementRejectReason(enhanced, rawPrompt) {
 }
 
 // ─────────────────────────── Provider call ───────────────────────────
+
+function readWithTimeout(reader, ms, label) {
+  return new Promise((resolve, reject) => {
+    const to = setTimeout(() => reject(new Error(label)), ms);
+    reader.read().then(
+      (v) => { clearTimeout(to); resolve(v); },
+      (e) => { clearTimeout(to); reject(e); },
+    );
+  });
+}
+
+function withTimeout(promise, ms, label) {
+  return new Promise((resolve, reject) => {
+    const to = setTimeout(() => reject(new Error(label)), ms);
+    Promise.resolve(promise).then(
+      (v) => { clearTimeout(to); resolve(v); },
+      (e) => { clearTimeout(to); reject(e); },
+    );
+  });
+}
+
+/**
+ * Turn an upstream SSE body into a normalised SSE stream of content deltas.
+ *
+ * Nothing is emitted until the first `content` token arrives, and `first`
+ * resolves to false when the upstream ends without producing any — which is
+ * what lets `callLLM` fall through to the next provider *before* the response
+ * headers are sent. Only `content` reaches the wire: `reasoning_content` is
+ * accumulated separately and never shown or stored.
+ *
+ * Returns { stream, first, result, error }.
+ */
+function pipeContentStream(res, { idleTimeoutMs, totalTimeoutMs, onToken, abort }) {
+  const encoder = new TextEncoder();
+  const acc = createAccumulator();
+  let actualModel = '';
+  let settleFirst;
+  const first = new Promise((resolve) => { settleFirst = resolve; });
+  let settled = false;
+  const settle = (v) => { if (!settled) { settled = true; settleFirst(v); } };
+  let controller = null;
+  let reader = null;
+  let closed = false;
+  let failure = null;
+
+  const stream = new ReadableStream({
+    start(c) { controller = c; },
+    cancel() {
+      closed = true;
+      try { if (reader) reader.cancel(); } catch { /* ignore */ }
+    },
+  });
+
+  const result = (async () => {
+    reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    const deadline = Date.now() + totalTimeoutMs;
+    try {
+      for (;;) {
+        if (closed) break;
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) throw new Error(`LLM stream exceeded the overall deadline (${totalTimeoutMs}ms)`);
+        const { done, value } = await readWithTimeout(reader, Math.min(idleTimeoutMs, remaining), `LLM stream idle for ${idleTimeoutMs}ms`);
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split('\n');
+        buffer = lines.pop() || '';
+        for (const line of lines) {
+          if (!line.startsWith('data:')) continue;
+          const d = line.slice(5).trim();
+          if (!d || d === '[DONE]') continue;
+          let j = null;
+          try { j = JSON.parse(d); } catch { continue; }
+          const before = acc.content.length;
+          accumulateDelta(acc, j.choices && j.choices[0] && j.choices[0].delta);
+          if (j.model) actualModel = j.model;
+          const delta = acc.content.slice(before);
+          if (!delta || closed) continue;
+          // The first content token is the point of no return for the caller.
+          settle(true);
+          controller.enqueue(encoder.encode(`data: ${JSON.stringify({ choices: [{ delta: { content: delta } }] })}\n\n`));
+        }
+        if (onToken) onToken(acc.content);
+      }
+      if (!acc.content) {
+        failure = 'Empty LLM response';
+        settle(false);
+        if (!closed) { try { controller.close(); } catch { /* ignore */ } }
+        return { content: '', actualModel: actualModel || '' };
+      }
+      settle(true);
+      if (!closed) { try { controller.close(); } catch { /* ignore */ } }
+      return { content: acc.content, actualModel: actualModel || '' };
+    } catch (e) {
+      failure = String((e && e.message) || e);
+      settle(false);
+      try { if (abort) abort(); } catch { /* ignore */ }
+      try { if (reader) await reader.cancel(); } catch { /* ignore */ }
+      if (!closed) { try { controller.error(e); } catch { /* ignore */ } }
+      throw e;
+    } finally {
+      try { reader.releaseLock(); } catch { /* ignore */ }
+    }
+  })();
+
+  return {
+    stream,
+    first,
+    result,
+    get error() { return failure; },
+  };
+}
+
 /**
  * Call the first LLM provider that answers with a usable completion.
  *
- * @param {object} env
- * @param {object} opts
- * @param {string} opts.systemPrompt
- * @param {string} opts.userPrompt
- * @param {boolean} [opts.stream]  false buffers a single JSON answer
- * @param {function} [opts.onToken] receives the accumulated text on stream
- * @returns {Promise<{ok, content?, providerUsed?, modelUsed?, actualModel?, error?, tried?}>}
+ * Non-streaming: resolves { ok, content, providerUsed, modelUsed, actualModel }.
+ * Streaming: resolves as soon as a provider has produced its first content
+ * token, with { ok, stream, result, providerUsed, modelUsed } — `stream` is a
+ * normalised SSE body and `result` resolves to { content, actualModel } when
+ * the upstream ends. A provider that answers with nothing never reaches the
+ * caller, so the chain still falls through.
  */
-export async function callLLM(env, { systemPrompt, userPrompt, stream = false, onToken, origin = '' }) {
+export async function callLLM(env, {
+  systemPrompt, userPrompt, stream = false, onToken, origin = '',
+  idleTimeoutMs = IDLE_TIMEOUT_MS, totalTimeoutMs = TOTAL_TIMEOUT_MS,
+} = {}) {
   const cfg = await getLLMConfig(env);
   const tried = [];
   let lastErr = null;
   for (const p of cfg.providers) {
-    const baseUrl = String(p.baseUrl || 'https://openrouter.ai/api/v1').replace(/\/$/, '');
+    const baseUrl = String(p.baseUrl || DEFAULT_LLM_BASE_URL).replace(/\/$/, '');
     const apiKey = resolveProviderApiKey(p, env);
     if (!apiKey) { tried.push(`${p.model} @ ${baseUrl} → Missing API key`); lastErr = 'Missing API key'; continue; }
     const ctrl = new AbortController();
-    const to = setTimeout(() => ctrl.abort(), 20000);
+    const to = setTimeout(() => ctrl.abort(), CONNECT_TIMEOUT_MS);
     let res;
     try {
       res = await fetch(`${baseUrl}/chat/completions`, {
@@ -207,7 +349,7 @@ export async function callLLM(env, { systemPrompt, userPrompt, stream = false, o
       });
     } catch (e) {
       clearTimeout(to);
-      lastErr = e.name === 'AbortError' ? 'Timeout 20s' : e.message;
+      lastErr = e.name === 'AbortError' ? `Timeout ${CONNECT_TIMEOUT_MS}ms` : e.message;
       tried.push(`${p.model} @ ${baseUrl} → ${lastErr}`);
       continue;
     }
@@ -221,39 +363,72 @@ export async function callLLM(env, { systemPrompt, userPrompt, stream = false, o
       continue;
     }
     if (!stream) {
-      const j = await res.json().catch(() => null);
+      let j = null;
+      try { j = await withTimeout(res.json(), idleTimeoutMs, `LLM response idle for ${idleTimeoutMs}ms`); }
+      catch (e) { lastErr = String((e && e.message) || e); tried.push(`${p.model} @ ${baseUrl} → ${lastErr}`); continue; }
       const content = j?.choices?.[0]?.message?.content || '';
       if (!content) { lastErr = 'Empty LLM response'; tried.push(`${p.model} @ ${baseUrl} → ${lastErr}`); continue; }
       return { ok: true, content, providerUsed: baseUrl, modelUsed: p.model, actualModel: j.model || p.model };
     }
-    // Stream: forward raw SSE to the caller, accumulate content for persistence.
-    const acc = createAccumulator();
-    let actualModel = p.model;
-    const decoder = new TextDecoder();
-    const reader = res.body.getReader();
-    let buffer = '';
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-      const lines = buffer.split('\n');
-      buffer = lines.pop() || '';
-      for (const line of lines) {
-        if (!line.startsWith('data: ')) continue;
-        const d = line.slice(6).trim();
-        if (d === '[DONE]' || !d) continue;
-        try {
-          const j = JSON.parse(d);
-          accumulateDelta(acc, j.choices?.[0]?.delta);
-          if (j.model) actualModel = j.model;
-        } catch { /* partial */ }
-      }
-      if (onToken) onToken(acc.content);
+    if (!res.body) { lastErr = 'Empty LLM response'; tried.push(`${p.model} @ ${baseUrl} → ${lastErr}`); continue; }
+    const piped = pipeContentStream(res, {
+      idleTimeoutMs, totalTimeoutMs, onToken, abort: () => ctrl.abort(),
+    });
+    const produced = await piped.first;
+    if (!produced) {
+      lastErr = piped.error || 'Empty LLM response';
+      tried.push(`${p.model} @ ${baseUrl} → ${String(lastErr).slice(0, 200)}`);
+      continue;
     }
-    if (!acc.content) { lastErr = 'Empty LLM response'; tried.push(`${p.model} @ ${baseUrl} → ${lastErr}`); continue; }
-    return { ok: true, content: acc.content, providerUsed: baseUrl, modelUsed: p.model, actualModel };
+    return { ok: true, stream: piped.stream, result: piped.result, providerUsed: baseUrl, modelUsed: p.model };
   }
   return { ok: false, error: String(lastErr || 'All LLM providers failed'), tried };
+}
+
+/**
+ * One tiny non-streaming call, used by POST /api/llm-config/test.
+ * Never persists anything and never falls through to another provider.
+ */
+export async function testLlmProvider(env, provider, { prompt = 'Reply with the single word: ok', timeoutMs = 15000 } = {}) {
+  const baseUrl = String((provider && provider.baseUrl) || '').replace(/\/$/, '');
+  const invalid = validateLlmBaseUrl(baseUrl);
+  if (invalid) return { ok: false, error: invalid };
+  const model = String((provider && provider.model) || '').trim();
+  if (!model) return { ok: false, error: 'model is required' };
+  const apiKey = resolveProviderApiKey(provider, env);
+  if (!apiKey) return { ok: false, error: 'No API key for this provider (set apiKey or its apiKeyEnv secret)' };
+  const started = Date.now();
+  const ctrl = new AbortController();
+  const to = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    const res = await fetch(`${baseUrl}/chat/completions`, {
+      method: 'POST',
+      signal: ctrl.signal,
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}`, 'X-Title': 'subq-studio' },
+      body: JSON.stringify({ model, stream: false, max_tokens: 32, messages: [{ role: 'user', content: String(prompt).slice(0, 500) }] }),
+    });
+    const text = await res.text().catch(() => '');
+    let j = null;
+    try { j = JSON.parse(text); } catch { j = null; }
+    const latency = Date.now() - started;
+    if (!res.ok) {
+      const msg = (j && (j.error?.message || j.error)) || text || `HTTP ${res.status}`;
+      return { ok: false, error: String(msg).slice(0, 500), status: res.status, latency_ms: latency, providerUsed: baseUrl, model };
+    }
+    const content = String(j?.choices?.[0]?.message?.content || '');
+    if (!content) return { ok: false, error: 'Empty LLM response', latency_ms: latency, providerUsed: baseUrl, model };
+    return { ok: true, providerUsed: baseUrl, model, actualModel: j.model || model, content: content.slice(0, 200), latency_ms: latency };
+  } catch (e) {
+    return {
+      ok: false,
+      error: e && e.name === 'AbortError' ? `Timeout after ${timeoutMs}ms` : String((e && e.message) || e),
+      latency_ms: Date.now() - started,
+      providerUsed: baseUrl,
+      model,
+    };
+  } finally {
+    clearTimeout(to);
+  }
 }
 
 /** Persist a successful enhancement (only when it is not a refusal). */

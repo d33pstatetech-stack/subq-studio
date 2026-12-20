@@ -1,30 +1,47 @@
 name = "subq-studio"
 main = "src/index.js"
-compatibility_date = "2025-01-01"
+compatibility_date = "2026-12-01"
+
+# The public hostname is fronted by a Cloudflare Access application named
+# "subq-studio" (account 3e37b0a010de20bc7fc5b6c9d0dcb285) covering
+# subq-studio.d33pstatetech.workers.dev/*, so every request must pass an
+# Access login from an allow-listed owner email before it reaches the Worker.
+# The Worker's own JWT check (src/lib/access.js, below) re-verifies that token.
+workers_dev = true
 
 # Built client (client/dist). Rebuild with `npm run build:client` before deploy.
 [assets]
 directory = "client/dist"
 binding = "ASSETS"
 not_found_handling = "single-page-application"
+# Route asset requests through the Worker so the SPA (and its deep-link
+# fallback) gets the same security headers and CSP as the API. Without this
+# Cloudflare serves matching files directly and the Worker's headers never run.
+run_worker_first = true
 
 # ── One D1 database for everything: catalog, history, LoRA library, enhancer ──
 [[d1_databases]]
 binding = "DB"
 database_name = "subq-studio"
-# Set after `wrangler d1 create subq-studio`:
-database_id = "00000000-0000-0000-0000-000000000000"
+database_id = "3306d2cc-8614-4073-93f5-97e8bc61827b"
+# Numbered migrations are applied by `npm run db:migrate:local|remote`
+# (scripts/migrate.mjs), which records them in `schema_migrations`.
+migrations_dir = "migrations"
 
 # ── One R2 bucket for generated media, uploads and archived outputs ──
 [[r2_buckets]]
 binding = "MEDIA"
 bucket_name = "subq-studio-assets"
-preview_bucket_name = "subq-studio-assets"
+
+[observability]
+enabled = true
+# Sample 100% of invocations: this is a single-operator console, not a fleet.
+head_sampling_rate = 1
 
 [vars]
 # Rollback switch for Prompt Atlas guide injection ("0" disables).
 GUIDE_INJECTION = "1"
-# Upstream API bases (overridable per environment).
+# Upstream API bases (overridable per environment; the adapters read these).
 MUAPI_BASE_URL = "https://api.muapi.ai/api/v1"
 WAVESPEED_BASE_URL = "https://api.wavespeed.ai/api/v3"
 REPLICATE_BASE_URL = "https://api.replicate.com/v1"
@@ -34,8 +51,25 @@ HF_PROXY_BASE_URL = ""
 # Repos the /api/hf/file proxy may serve (comma-separated owner/repo or owner/*).
 # Empty by default: public adapters are fetched by the provider directly.
 HF_PROXY_REPO_ALLOWLIST = ""
-# R2 account id (plain var; the access keys are secrets).
-# R2_ACCOUNT_ID = ""
+# Cloudflare Access JWT verification (defense in depth behind the edge gate).
+# The Worker fails closed if either value is missing.
+CF_ACCESS_TEAM_DOMAIN = "falling-wildflower-e6e1.cloudflareaccess.com"
+CF_ACCESS_AUD = "1a49f7a16525cb6ae6901b049d377336875556f1f74a64398a28557bac5f40d8"
+# AUTH_MODE = "open"   # unprotected LAN deployment only; never set in production
+# Extra origins allowed to call the API cross-origin (the SPA is same-origin).
+# ALLOWED_ORIGINS = ""
+# Restrict the output archiver to known provider CDNs (comma-separated suffixes).
+# ARCHIVE_HOST_ALLOWLIST = "replicate.delivery,api.muapi.ai,api.wavespeed.ai"
+# Replicate catalog sync budget (hard cap + concurrency) for one invocation.
+# REPLICATE_SYNC_MAX_MODELS = "1000"
+# REPLICATE_SYNC_CONCURRENCY = "6"
+# Owner models, independent of the curated collections and distinct from LoRA weights.
+REPLICATE_PINNED_MODELS = "d33pstatetech-stack/aznten_replicate,d33pstatetech-stack/aznten-flux.1-dev-replicate"
+# R2 account id + bucket name for presigned GET URLs (the access keys are secrets).
+R2_ACCOUNT_ID = "3e37b0a010de20bc7fc5b6c9d0dcb285"
+R2_BUCKET = "subq-studio-assets"
+# Bucket name used when presigning GET URLs (defaults to subq-studio-assets).
+# R2_BUCKET = "subq-studio-assets"
 
 # Secrets (set with `wrangler secret put <NAME>` or in .dev.vars):
 #   MUAPI_API_KEY, REPLICATE_API_TOKEN, WAVESPEED_API_KEY

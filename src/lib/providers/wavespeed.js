@@ -6,7 +6,9 @@
  *   {code, message, data: {id, status, outputs, ...}}
  * Poll: GET {base}/predictions/{id}/result -> same envelope.
  */
-import { normalizeStatus } from '../providers.js';
+import { normalizeStatus, upstreamFailure } from '../providers.js';
+import { normalizeWavespeedCatalog } from '../catalog.js';
+import { baseUrl as envBase, joinEndpoint } from '../util.js';
 
 const BASE = 'https://api.wavespeed.ai/api/v3';
 const WS_FAIL = ['failed', 'cancelled', 'canceled', 'timeout', 'deleted'];
@@ -28,10 +30,16 @@ export const wavespeed = {
 
   apiKey(env) { return env.WAVESPEED_API_KEY || ''; },
 
+  /** WAVESPEED_BASE_URL overrides the hard-coded upstream (proxy / staging). */
+  baseUrl(env) { return envBase(env, 'WAVESPEED_BASE_URL', BASE); },
+
+  /** A stored catalog endpoint resolved against the configured base. */
+  endpointUrl(env, endpoint) { return joinEndpoint(this.baseUrl(env), endpoint); },
+
   async submit(env, model, body) {
     const key = this.apiKey(env);
     if (!key) return { ok: false, status: 500, error: 'WAVESPEED_API_KEY not configured' };
-    const url = String(model.endpoint || '').startsWith('http') ? model.endpoint : `https://api.wavespeed.ai${model.endpoint}`;
+    const url = this.endpointUrl(env, model && model.endpoint);
     const res = await fetch(url, {
       method: 'POST',
       headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
@@ -51,10 +59,20 @@ export const wavespeed = {
   async poll(env, jobId) {
     const key = this.apiKey(env);
     if (!key) return { ok: false, status: 'failed', outputs: [], error: 'WAVESPEED_API_KEY not configured', raw: null };
-    const res = await fetch(`${BASE}/predictions/${encodeURIComponent(jobId)}/result`, { headers: { Authorization: `Bearer ${key}` } });
+    let res;
+    try {
+      res = await fetch(`${this.baseUrl(env)}/predictions/${encodeURIComponent(jobId)}/result`, { headers: { Authorization: `Bearer ${key}` } });
+    } catch (e) {
+      return { ok: false, status: 'processing', outputs: [], error: `Network error: ${String((e && e.message) || e)}`.slice(0, 300), raw: null, retryable: true };
+    }
     const raw = await res.json().catch(() => null);
     const d = (raw && raw.data) || raw || {};
     const status = normalizeStatus(d.status, { fail: WS_FAIL, done: WS_DONE });
+    // A non-OK envelope with no usable status is a dead job, not a running one.
+    if (!res.ok && (status === 'processing' || status === 'queued')) {
+      const failed = upstreamFailure(raw, res.status);
+      return { ...failed, raw: { status, outputs: [], error: failed.error, timings: null } };
+    }
     return {
       ok: res.ok,
       status,
@@ -67,7 +85,7 @@ export const wavespeed = {
   async cancel(env, jobId) {
     const key = this.apiKey(env);
     if (!key) return { ok: false, status: 'failed', raw: { error: 'WAVESPEED_API_KEY not configured' } };
-    const res = await fetch(`${BASE}/predictions/${encodeURIComponent(jobId)}/cancel`, {
+    const res = await fetch(`${this.baseUrl(env)}/predictions/${encodeURIComponent(jobId)}/cancel`, {
       method: 'POST', headers: { Authorization: `Bearer ${key}` },
     });
     return { ok: res.ok, status: res.ok ? 'canceled' : 'failed', raw: await res.json().catch(() => null) };
@@ -77,17 +95,20 @@ export const wavespeed = {
   async syncCatalog(env) {
     const key = this.apiKey(env);
     if (!key) return { ok: false, error: 'WAVESPEED_API_KEY not configured' };
-    const res = await fetch(`${BASE}/models`, { headers: { Authorization: `Bearer ${key}` } });
+    const res = await fetch(`${this.baseUrl(env)}/models`, { headers: { Authorization: `Bearer ${key}` } });
     if (!res.ok) return { ok: false, error: `Failed to fetch catalog (${res.status})` };
     return { ok: true, catalog: await res.json() };
   },
+
+  /** The sync result -> catalog rows (kept out of the route layer). */
+  normalizeCatalog(res) { return normalizeWavespeedCatalog(res.catalog); },
 
   /** Account balance for the dashboard. */
   async balance(env) {
     const key = this.apiKey(env);
     if (!key) return { provider: 'wavespeed', source: 'unconfigured', balance: null, hint: 'Set WAVESPEED_API_KEY' };
     try {
-      const r = await fetch(`${BASE}/balance`, { headers: { Authorization: 'Bearer ' + key } });
+      const r = await fetch(`${this.baseUrl(env)}/balance`, { headers: { Authorization: 'Bearer ' + key } });
       const j = await r.json().catch(() => ({}));
       if (j.code !== 200) return { provider: 'wavespeed', source: 'live', balance: null, error: j.message || `HTTP ${r.status}` };
       return { provider: 'wavespeed', source: 'live', balance: j.data && j.data.balance, currency: 'USD', asOf: new Date().toISOString() };

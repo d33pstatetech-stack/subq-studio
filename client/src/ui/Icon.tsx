@@ -11,6 +11,7 @@ const PATHS: Record<string, string> = {
   copy: 'M8 8h13v13H8zM16 8V3H3v13h5',
   check: 'M4 12.5l5 5L20 6.5',
   plus: 'M12 5v14M5 12h14',
+  minus: 'M5 12h14',
   x: 'M5 5l14 14M19 5L5 19',
   search: 'M11 19a8 8 0 1 0 0-16 8 8 0 0 0 0 16zM21 21l-4.3-4.3',
   folder: 'M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z',
@@ -43,15 +44,26 @@ const PATHS: Record<string, string> = {
 }
 
 const FILLED = new Set(['star', 'play', 'stop', 'dot'])
+const warned = new Set<string>()
+
+export function hasIcon(name: string): boolean {
+  return name in PATHS
+}
 
 export default function Icon({ name, size = 16, className = '', filled }: { name: keyof typeof PATHS | string; size?: number; className?: string; filled?: boolean }) {
-  const d = PATHS[name] || PATHS.info
+  const d = PATHS[name]
+  // An unknown name silently renders the info glyph, which hides typos until
+  // someone notices the wrong icon in production.
+  if (!d && import.meta.env?.DEV && !warned.has(name)) {
+    warned.add(name)
+    console.warn(`[icon] unknown icon name "${name}"`)
+  }
   const isFill = filled ?? FILLED.has(name)
   return (
     <svg width={size} height={size} viewBox="0 0 24 24" aria-hidden="true" className={className}
       fill={isFill ? 'currentColor' : 'none'} stroke={isFill ? 'none' : 'currentColor'}
       strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round">
-      <path d={d} />
+      <path d={d || PATHS.info} />
     </svg>
   )
 }

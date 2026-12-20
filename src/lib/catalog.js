@@ -20,12 +20,33 @@ const STRIP_SUFFIXES = [
 export function inferGroupOf(category) {
   if (!category) return null;
   const c = String(category).toLowerCase();
-  if (c.includes('image') && !c.includes('video')) return 'image';
-  if (c.includes('video')) return 'video';
-  if (c.includes('audio') || c.includes('music') || c.includes('speech')) return 'audio';
-  if (c.includes('3d')) return '3d';
-  if (c.includes('text') && !c.includes('image') && !c.includes('video')) return 'text';
+  // Classify by output, not by the media consumed (e.g. image-to-3d).
+  const output = c.trim().split(/[\s_-]+to[\s_-]+/).at(-1);
+  if (output.includes('3d')) return '3d';
+  if (output.includes('video')) return 'video';
+  if (output.includes('image')) return 'image';
+  if (/audio|music|speech|sound|voice/.test(output)) return 'audio';
+  if (/text|llm/.test(output)) return 'text';
   return 'other';
+}
+
+const TASK_CATEGORIES = {
+  'text-to-image': 'Text to Image', 'image-to-image': 'Image to Image', 'reference-to-image': 'Reference to Image',
+  'text-to-video': 'Text to Video', 'image-to-video': 'Image to Video', 'video-to-video': 'Video to Video',
+  'reference-to-video': 'Reference to Video', 'audio-to-video': 'Audio to Video',
+  'text-to-audio': 'Text to Audio', 'video-to-audio': 'Video to Audio', 'audio-to-audio': 'Audio to Audio',
+  'text-to-speech': 'Text to Speech', 'speech-to-text': 'Speech to Text', 'speech-to-speech': 'Speech to Speech',
+  'text-to-3d': 'Text to 3D', 'image-to-3d': 'Image to 3D', 'image-to-text': 'Image to Text',
+  'video-to-text': 'Video to Text', 'text-to-text': 'Text to Text',
+};
+const taskCategory = (value) => TASK_CATEGORIES[String(value || '').trim().toLowerCase().replace(/[\s_]+/g, '-')];
+
+function namedTask(id) {
+  for (const [task, category] of Object.entries(TASK_CATEGORIES)) {
+    if (new RegExp(`(^|[/_-])${task}(?=$|[/_-])`, 'i').test(id)) return category;
+  }
+  const short = String(id).match(/(?:^|[/_-])(i2v|t2v|i2i|t2i)(?=$|[/_-])/i)?.[1].toLowerCase();
+  return { i2v: 'Image to Video', t2v: 'Text to Video', i2i: 'Image to Image', t2i: 'Text to Image' }[short] || null;
 }
 
 const TAG_TO_CATEGORY = {
@@ -136,11 +157,15 @@ export function normalizeMuapiCatalog(catalog, spec) {
   const out = [];
   for (const m of catalog.models || []) {
     const name = m.name;
-    const openAPIPath = lookup[name] || null;
+    if (!name || m.is_enabled === false || m.is_enabled === 0 || m.is_coming_soon === true) continue;
+    const openAPIPath = (paths[m.endpoint]?.post ? m.endpoint : lookup[name]) || null;
     const pathItem = openAPIPath ? paths[openAPIPath] : null;
-    const tag = pathItem?.post?.tags?.[0] || '';
-    const category = TAG_TO_CATEGORY[tag] || inferGroupOf(m.group_of) || 'Other';
-    const groupOf = m.group_of || inferGroupOf(category);
+    const tagCategory = TAG_TO_CATEGORY[pathItem?.post?.tags?.[0]];
+    const upstreamGroup = inferGroupOf(m.group_of);
+    const category = taskCategory(m.category) || namedTask(name)
+      || (tagCategory !== 'Other' ? tagCategory : null)
+      || ({ image: 'Image', video: 'Video', audio: 'Audio', text: 'Text', '3d': '3D' }[upstreamGroup]) || 'Other';
+    const groupOf = inferGroupOf(category);
     const schemaResult = pathItem ? extractMuapiSchema(pathItem, schemas) : null;
     out.push({
       id: name, name,
@@ -159,18 +184,27 @@ export function normalizeMuapiCatalog(catalog, spec) {
 // ─────────────────────────── WaveSpeed ───────────────────────────
 function wsCategoryFor(type, id) {
   const t = String(type || '').toLowerCase();
-  if (t === 'image') return /edit|i2i|image-to-image/.test(id) ? 'Image to Image' : 'Text to Image';
-  if (t === 'video') return /i2v|image-to-video/.test(id) ? 'Image to Video' : 'Text to Video';
+  const task = taskCategory(t);
+  if (task) return task;
+  if (['training', 'content-moderation'].includes(t)) return t === 'training' ? 'Training' : 'Other';
+  if (t === 'image') return namedTask(id) || (/edit/i.test(id) ? 'Image to Image' : 'Text to Image');
+  if (t === 'video') return namedTask(id) || 'Text to Video';
   if (t === 'audio') return 'Text to Audio';
   if (t === '3d') return 'Text to 3D';
-  return 'Other';
+  if (['digital-human', 'motion-control'].includes(t)) return 'Image to Video';
+  if (t === 'lyrics-generation') return 'Text to Text';
+  if (t === 'upscale-image') return 'Image Upscale';
+  if (t === 'upscale-video') return 'Video Upscale';
+  const group = inferGroupOf(t);
+  if (group !== 'other') return t.split('-').map((part) => part === '3d' ? '3D' : part[0].toUpperCase() + part.slice(1)).join(' ');
+  return namedTask(id) || 'Other';
 }
 function wsFamilyFor(id) {
   const parts = String(id || '').split('/');
   if (parts.length < 2) return null;
-  // wavespeed-ai/wan-2.2/t2v -> "wan-2.2"; drop a trailing task segment.
-  const seg = parts[1];
-  return /^(t2v|i2v|t2i|i2i|v2v)$/.test(parts[2] || '') || parts.length === 2 ? seg : seg;
+  // wavespeed-ai/wan-2.2/t2v -> "wan-2.2": the family is the second segment,
+  // whatever task segment (t2v/i2v/…) follows it.
+  return parts[1] || null;
 }
 function wsNormalizeProp(p, required, name) {
   const t = String(p.type || 'string').toLowerCase();
@@ -227,7 +261,7 @@ const COLLECTION_GROUP = {
 const NAME_RULES = [
   [/^text-to-image$|t2i|text2image|text-to-image/i, 'image'],
   [/image-to-image|i2i|img2img|depth|upscale|upscal|restore|inpaint|outpaint|background-remove|bg-removal|photo-restor|super-resolution/i, 'image'],
-  [/lora|flux|sdxl|stable-diffusion|qwen-image|recraft|ideogram|photomaker|flux-kontext|nano-banana|imagen|seedream|hidream|gpt-image|dall|midjourney|topaz|krea/i, 'image'],
+  [/flux|sdxl|stable-diffusion|qwen-image|recraft|ideogram|photomaker|flux-kontext|nano-banana|imagen|seedream|hidream|gpt-image|dall|midjourney|krea/i, 'image'],
   [/image-to-video|i2v|text-to-video|t2v|video-to-video|animate|wan-|kling|seedance|hailuo|minimax|luma|veo|ltx|runway|pika|hunyuan|moviepy|stable-video|mochi/i, 'video'],
   [/lipsync|talking-head|avatar/i, 'video'],
   [/text-to-speech|tts|speech|stt|whisper|voice-clone|speech-to-text|transcri/i, 'audio'],
@@ -236,11 +270,13 @@ const NAME_RULES = [
   [/chat-?gpt|llama|mistral|llm|qwen\d|text-generation|qwen2|qwen3/i, 'text'],
 ];
 function groupFromReplicate(name, collections) {
-  for (const c of collections) {
-    const g = COLLECTION_GROUP[c];
-    if (g) return g;
-  }
-  for (const [re, g] of NAME_RULES) if (re.test(name)) return g;
+  const task = namedTask(name);
+  if (task) return inferGroupOf(task);
+  const groups = new Set(collections.map((c) => COLLECTION_GROUP[c]).filter(Boolean));
+  if (groups.size === 1) return groups.values().next().value;
+  // Prefer a specific family match over generic LoRA naming and network order.
+  for (const [re, g] of NAME_RULES) if (re.test(name) && (!groups.size || groups.has(g))) return g;
+  if (groups.size) return [...groups].sort()[0];
   return 'other';
 }
 /** Replicate's openapi_schema -> our {type, options, required, default} shape. */
@@ -260,7 +296,9 @@ export function replicateInputSchema(latestVersion) {
     if (p.default !== undefined) spec.default = p.default;
     if (p.title) spec.title = p.title;
     if (p.description) spec.description = String(p.description).slice(0, 500);
-    if (p.format) spec.format = p.format;
+    const concrete = p.type ? p : p.anyOf?.find((choice) => choice.type === t) || p;
+    if (concrete.format) spec.format = concrete.format;
+    if (concrete.items?.type) spec.items = { type: mapType(concrete.items.type) };
     if (p.minimum !== undefined) spec.min = p.minimum;
     if (p.maximum !== undefined) spec.max = p.maximum;
     params[n] = spec;
@@ -273,11 +311,14 @@ export function normalizeReplicateModel(m, collections = []) {
   const name = m.name ? `${m.owner}/${m.name}` : String(m.url || '').replace('https://api.replicate.com/v1/models/', '');
   const latest = m.latest_version || null;
   const { params, defaults } = replicateInputSchema(latest);
-  const group = groupFromReplicate(name, collections);
+  const ownerTask = /^d33pstatetech-stack\/aznten(?:_replicate|-flux\.1-dev-replicate)$/i.test(name) ? 'Text to Image' : null;
+  const group = ownerTask ? inferGroupOf(ownerTask) : groupFromReplicate(name, collections);
+  const tasks = [...new Set(collections.map(taskCategory).filter((c) => c && inferGroupOf(c) === group))];
+  const category = ownerTask || namedTask(name) || (tasks.length === 1 ? tasks[0] : group.charAt(0).toUpperCase() + group.slice(1));
   return {
     id: name, name,
     description: String(m.description || '').slice(0, 500),
-    category: group === 'other' ? 'Other' : group.charAt(0).toUpperCase() + group.slice(1),
+    category,
     family: null, group_of: group,
     cost: 0, cost_currency: 'USD', dynamic_pricing: 0,
     endpoint: '', estimate_endpoint: null,
@@ -290,77 +331,184 @@ export function normalizeReplicateModel(m, collections = []) {
 }
 
 // ─────────────────────────── write to D1 ───────────────────────────
+
+/** D1's batch() is atomic but bounded; above this we chunk and signal instead. */
+const ATOMIC_MAX_STATEMENTS = 100;
+const ATOMIC_MAX_BYTES = 400_000;
+const CHUNK = 50;
+
+function sqlNow() {
+  return new Date().toISOString().replace('T', ' ').slice(0, 19);
+}
+
+function safeParse(text) {
+  try { const v = JSON.parse(text || '{}'); return v && typeof v === 'object' ? v : {}; } catch { return {}; }
+}
+
 /**
- * Replace one provider's catalog rows in a single logical operation.
- * D1 has no interactive transactions across awaits in a Worker, so the delete
- * and the batched inserts are ordered deletes-last-safe: rows are inserted
- * under new ids only after old ones are removed, and a crash mid-way leaves the
- * catalog meta unsynced so the next sync repairs it.
+ * Upsert the per-provider sync signal.
+ * state: 'syncing' | 'ok' | 'failed' | 'unknown'.
+ * `detail` may carry { error, progress, synced_at, total_models }.
+ * Falls back to the pre-0002 column set so an un-migrated database still works.
  */
-export async function writeCatalog(env, provider, rows) {
+export async function setSyncState(env, provider, state, detail = {}) {
+  const DB = env && env.DB;
+  if (!DB) return false;
+  const payload = detail || {};
+  const detailJson = JSON.stringify(payload).slice(0, 4000);
+  const error = payload.error ? String(payload.error).slice(0, 500) : null;
+  const lastSync = payload.synced_at || null;
+  const total = Number.isFinite(Number(payload.total_models)) ? Number(payload.total_models) : null;
+  try {
+    await DB.prepare(
+      `INSERT INTO catalog_meta (provider, last_sync, total_models, detail_json, sync_state, sync_error)
+       VALUES (?, ?, ?, ?, ?, ?)
+       ON CONFLICT(provider) DO UPDATE SET
+         last_sync = COALESCE(excluded.last_sync, catalog_meta.last_sync),
+         total_models = COALESCE(excluded.total_models, catalog_meta.total_models),
+         detail_json = excluded.detail_json,
+         sync_state = excluded.sync_state,
+         sync_error = excluded.sync_error`
+    ).bind(provider, lastSync, total, detailJson, state, error).run();
+    return true;
+  } catch {
+    try {
+      await DB.prepare(
+        "INSERT OR REPLACE INTO catalog_meta (provider, last_sync, total_models, detail_json) VALUES (?, COALESCE(?, datetime('now')), ?, ?)"
+      ).bind(provider, lastSync, total ?? 0, detailJson).run();
+    } catch { /* best effort */ }
+    return false;
+  }
+}
+
+/** The catalog signal for one provider (or all of them). Never throws. */
+export async function readCatalogMeta(env, provider = null) {
+  const DB = env && env.DB;
+  if (!DB) return [];
+  const shape = (r, state) => ({
+    provider: r.provider,
+    state: state || r.sync_state || 'unknown',
+    last_sync: r.last_sync || null,
+    total_models: r.total_models ?? 0,
+    error: r.sync_error || null,
+    detail: safeParse(r.detail_json),
+  });
+  const query = async (cols) => {
+    const sql = `SELECT ${cols} FROM catalog_meta${provider ? ' WHERE provider = ?' : ''} ORDER BY provider`;
+    const stmt = DB.prepare(sql);
+    const { results } = await (provider ? stmt.bind(provider) : stmt).all();
+    return results || [];
+  };
+  try {
+    return (await query('provider, last_sync, total_models, detail_json, sync_state, sync_error')).map((r) => shape(r));
+  } catch {
+    try {
+      return (await query('provider, last_sync, total_models, detail_json')).map((r) => shape(r, 'unknown'));
+    } catch { return []; }
+  }
+}
+
+/**
+ * Replace one provider's catalog rows.
+ *
+ * When the payload fits a single D1 batch (which is atomic), the deletes and
+ * every insert go in one call: the catalog is never partially replaced. Larger
+ * catalogs are chunked, and `catalog_meta.sync_state` carries the signal
+ * ('syncing' → 'ok' / 'failed') that `/api/models`, `/api/catalog/status` and
+ * `/api/health` surface, so a partial write is always detectable.
+ */
+export async function writeCatalog(env, provider, rows, detail = {}) {
   const DB = env.DB;
   const prev = await DB.prepare('SELECT COUNT(*) AS c FROM models WHERE provider = ?').bind(provider).first();
   const previous = prev ? prev.c : 0;
-  await DB.prepare('DELETE FROM model_params WHERE provider = ?').bind(provider).run();
-  await DB.prepare('DELETE FROM models WHERE provider = ?').bind(provider).run();
-  const modelStmts = [];
-  const paramStmts = [];
+  const statements = [
+    DB.prepare('DELETE FROM model_params WHERE provider = ?').bind(provider),
+    DB.prepare('DELETE FROM models WHERE provider = ?').bind(provider),
+  ];
   let withParams = 0;
+  let bytes = 0;
   for (const r of rows) {
-    modelStmts.push(DB.prepare(
+    statements.push(DB.prepare(
       'INSERT INTO models (provider, id, name, description, category, family, group_of, cost, cost_currency, dynamic_pricing, endpoint, estimate_endpoint, playground_url, llms_txt_url, version_id, run_count, is_official) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
     ).bind(
       provider, r.id, r.name, r.description || '', r.category || '', r.family || null, r.group_of || null,
       r.cost || 0, r.cost_currency || 'USD', r.dynamic_pricing ? 1 : 0, r.endpoint || '', r.estimate_endpoint || null,
       r.playground_url || null, r.llms_txt_url || null, r.version_id || null, r.run_count || 0, r.is_official ? 1 : 0,
     ));
+    bytes += JSON.stringify(r).length;
     if (r.schema && Object.keys(r.schema).length) {
-      paramStmts.push(DB.prepare('INSERT INTO model_params (provider, model_id, schema_json, defaults_json) VALUES (?, ?, ?, ?)')
+      statements.push(DB.prepare('INSERT INTO model_params (provider, model_id, schema_json, defaults_json) VALUES (?, ?, ?, ?)')
         .bind(provider, r.id, JSON.stringify(r.schema), JSON.stringify(r.defaults || {})));
       withParams++;
     }
   }
-  for (let i = 0; i < modelStmts.length; i += 50) await DB.batch(modelStmts.slice(i, i + 50));
-  for (let i = 0; i < paramStmts.length; i += 50) await DB.batch(paramStmts.slice(i, i + 50));
-  await DB.prepare("INSERT OR REPLACE INTO catalog_meta (provider, last_sync, total_models, detail_json) VALUES (?, datetime('now'), ?, ?)")
-    .bind(provider, rows.length, JSON.stringify({ with_params: withParams })).run();
-  return { total: rows.length, with_params: withParams, added: rows.length - previous, previous };
+  const atomic = statements.length <= ATOMIC_MAX_STATEMENTS && bytes <= ATOMIC_MAX_BYTES;
+  try {
+    if (atomic) {
+      await DB.batch(statements);
+    } else {
+      for (let i = 0; i < statements.length; i += CHUNK) await DB.batch(statements.slice(i, i + CHUNK));
+    }
+  } catch (e) {
+    await setSyncState(env, provider, 'failed', { error: String((e && e.message) || e) });
+    throw e;
+  }
+  await setSyncState(env, provider, 'ok', { ...detail, synced_at: sqlNow(), total_models: rows.length, with_params: withParams });
+  return { total: rows.length, with_params: withParams, added: rows.length - previous, previous, atomic };
 }
 
-/** Per-provider sync entry points, dispatching through the provider adapter. */
+/**
+ * Sync one provider's catalog through its adapter. The adapter owns every
+ * upstream difference (pagination, concurrency, caps, normalisation); this
+ * function only records the signal and writes the rows.
+ *
+ * extra: { extraModels, maxModels, concurrency, onProgress }
+ */
 export async function syncProvider(env, provider, extra = {}) {
-  const res = await provider.syncCatalog(env);
-  if (!res.ok) return json({ error: res.error }, 502);
   const started = Date.now();
-  let rows;
-  if (provider.id === 'muapi') rows = normalizeMuapiCatalog(res.models, res.spec);
-  else if (provider.id === 'wavespeed') rows = normalizeWavespeedCatalog(res.catalog);
-  else if (provider.id === 'replicate') {
-    // The collections union is fetched by the adapter; each model record is
-    // fetched by name and carries its own latest_version schema.
-    const byName = new Map();
-    for (const slug of res.collections) {
-      const col = await res.upstream(`/v1/collections/${slug}`);
-      for (const m of col.models || []) {
-        const name = m.name ? `${m.owner}/${m.name}` : m.url?.split('/v1/models/')[1];
-        if (name && !byName.has(name)) byName.set(name, { owner: m.owner, name: m.name, collections: [slug] });
-        else if (name && byName.has(name)) byName.get(name).collections.push(slug);
-      }
-    }
-    for (const extraName of extra.extraModels || []) {
-      const [owner, name] = extraName.split('/');
-      if (owner && name) byName.set(extraName, { owner, name, collections: byName.get(extraName)?.collections || [] });
-    }
-    rows = [];
-    for (const [name, meta] of byName) {
-      try {
-        const m = await res.upstream(`/v1/models/${meta.owner}/${meta.name}`);
-        rows.push(normalizeReplicateModel(m, meta.collections || []));
-      } catch { /* one dead model must not abort a 1000-model sync */ }
-    }
-  } else {
+  if (!provider || typeof provider.syncCatalog !== 'function' || typeof provider.normalizeCatalog !== 'function') {
     return json({ error: 'unknown provider' }, 404);
   }
-  const stats = await writeCatalog(env, provider.id, rows);
-  return json({ ok: true, provider: provider.id, ...stats, took_ms: Date.now() - started, synced_at: new Date().toISOString() });
+  const startedAt = new Date(started).toISOString();
+  await setSyncState(env, provider.id, 'syncing', { started_at: startedAt });
+
+  let res, rows;
+  try {
+    res = await provider.syncCatalog(env, {
+      extraModels: extra.extraModels,
+      maxModels: extra.maxModels,
+      concurrency: extra.concurrency,
+    });
+    if (!res.ok) throw new Error(res.error);
+    rows = provider.normalizeCatalog(res);
+    if (!rows.length) throw new Error('Upstream returned no models; the existing catalog was kept.');
+  } catch (e) {
+    const error = String(e?.message || e);
+    await setSyncState(env, provider.id, 'failed', { error, started_at: startedAt });
+    return json({ error, sync_state: 'failed', provider: provider.id }, 502);
+  }
+
+  let stats;
+  try {
+    stats = await writeCatalog(env, provider.id, rows, {
+      truncated: !!res.truncated, scanned: res.scanned ?? rows.length,
+      missing: res.missing ?? 0, max_models: res.maxModels ?? null,
+    });
+  } catch (e) {
+    const error = 'Catalog write failed: ' + String(e?.message || e);
+    await setSyncState(env, provider.id, 'failed', { error, started_at: startedAt });
+    return json({ error, sync_state: 'failed', provider: provider.id }, 500);
+  }
+  return json({
+    ok: true,
+    provider: provider.id,
+    ...stats,
+    sync_state: 'ok',
+    truncated: !!res.truncated,
+    scanned: res.scanned ?? rows.length,
+    missing: res.missing ?? 0,
+    max_models: res.maxModels ?? null,
+    took_ms: Date.now() - started,
+    synced_at: new Date().toISOString(),
+  });
 }

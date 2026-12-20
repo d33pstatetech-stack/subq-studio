@@ -7,13 +7,15 @@
  *   POST /api/outputs/save            {provider, urls, model, jobId} archive to R2
  *   POST /api/estimate                {provider, modelId, params}
  *
- * The provider adapter owns every upstream difference; this file owns the
- * policy that used to be copy-pasted three times: auth, HF URL rewriting,
- * history writes and the archive pipeline.
+ * The provider adapter owns every upstream difference (including the submit
+ * body shape and the estimate call); this file owns the policy that used to be
+ * copy-pasted three times: auth, HF URL rewriting, history writes and the
+ * archive pipeline.
  */
-import { json, readJson, bg, insertRun, updateRun, archiveUrl } from '../lib/http.js';
-import { getProvider } from '../lib/providers.js';
+import { json, readJson, bg, updateRun, archiveUrl, safeDecode } from '../lib/http.js';
+import { getProvider, normalizeRunStatus, TERMINAL } from '../lib/providers.js';
 import { buildApiBody, withPrompt } from '../lib/params.js';
+import { insertRunWithCost, numericUsd, resolveRunCost } from '../lib/history.js';
 
 /** Rewrite HF weight URLs to this Worker's proxy for allowlisted repos. */
 function rewriteHfUrls(body, env, request) {
@@ -40,6 +42,35 @@ async function modelRow(env, provider, modelId) {
   } catch { return null; }
 }
 
+async function archiveOutputs(env, provider, model, jobId, urls, allUrls = urls, oldKeys = []) {
+  const saved = [], errors = [], keys = [...oldKeys];
+  for (const [i, url] of urls.entries()) {
+    const slot = allUrls[i] === url ? i : allUrls.indexOf(url);
+    if (slot < 0) { errors.push({ url, error: 'Not an output of this job' }); continue; }
+    try {
+      const key = keys[slot];
+      const existing = key ? await env.MEDIA.head(key) : null;
+      const asset = existing?.size ? { key, size: existing.size, contentType: existing.httpMetadata?.contentType } :
+        await archiveUrl(env, { url, provider, model, jobId, index: slot });
+      saved.push({ ...asset, index: i });
+      keys[slot] = asset.key;
+    } catch (e) {
+      errors.push({ url, error: String(e?.message || e).slice(0, 200) });
+    }
+  }
+  if (jobId && saved.length) await updateRun(env, provider, jobId, { r2_keys: keys }, { respectTerminal: true });
+  return { saved, errors, archived: saved.length > 0 };
+}
+
+function storedList(value) {
+  try { const list = JSON.parse(value || '[]'); return Array.isArray(list) ? list : []; } catch { return []; }
+}
+
+function storedRun(env, provider, job) {
+  return env.DB.prepare('SELECT model, output_urls_json, r2_keys_json FROM runs WHERE provider = ? AND external_job_id = ? ORDER BY id DESC LIMIT 1')
+    .bind(provider, job).first();
+}
+
 async function schemaRow(env, provider, modelId) {
   try {
     const p = await env.DB.prepare('SELECT schema_json FROM model_params WHERE provider = ? AND model_id = ?').bind(provider, modelId).first();
@@ -60,21 +91,16 @@ export async function handleGeneration(request, env, path, url, ctx) {
     const model = await modelRow(env, provider.id, modelId);
     if (!model) return json({ error: 'Model not found in catalog' }, 404);
     const schema = await schemaRow(env, provider.id, modelId);
+
+    // One body for every provider: coerced against the model schema, prompt
+    // merged in, private HF weights proxied. The adapter wraps it (Replicate
+    // sends {version|model, input}), so what history records is what went out.
     let apiBody = withPrompt(buildApiBody(body.params || {}, schema), body.prompt);
     apiBody = rewriteHfUrls(apiBody, env, request);
 
     let res;
-    // What actually goes upstream is also what history records.
-    let submittedInput = apiBody;
     try {
-      if (provider.id === 'replicate') {
-        // Replicate takes {version|model, input}; the prompt lives inside input.
-        submittedInput = { ...(body.params || {}), ...(body.prompt ? { prompt: body.prompt } : {}) };
-        const payload = model.version_id ? { version: model.version_id, input: submittedInput } : { input: submittedInput };
-        res = await provider.submit(env, model, payload, { preferWait: !!body.preferWait });
-      } else {
-        res = await provider.submit(env, model, apiBody);
-      }
+      res = await provider.submit(env, model, apiBody, { preferWait: !!body.preferWait });
     } catch (e) {
       return json({ error: 'Network error', message: e.message }, 502);
     }
@@ -82,20 +108,21 @@ export async function handleGeneration(request, env, path, url, ctx) {
       return json({ error: `${provider.label} error (${res.status})`, message: res.error || 'unknown', status: res.status, data: res.data ?? null }, res.status >= 400 ? res.status : 502);
     }
     const jobId = res.jobId || '';
+    const status = normalizeRunStatus(res.data && res.data.status);
+    const cost = resolveRunCost(res.data, model);
     if (jobId) {
       const enhancementId = parseInt(body.enhancementId, 10) || null;
-      bg(ctx, insertRun(env, {
-        source_app: 'studio', provider: provider.id, model: modelId, input: submittedInput,
+      bg(ctx, insertRunWithCost(env, {
+        source_app: 'studio', provider: provider.id, model: modelId, input: apiBody,
         enhancement_id: enhancementId, external_job_id: jobId,
-        status: (res.data && res.data.status) || 'submitted',
-        cost_hint: res.data && res.data.cost != null ? String(res.data.cost) : (model.cost ? JSON.stringify({ base_price_usd: model.cost }) : ''),
-      }));
+        status, cost_hint: cost.hint,
+      }, cost.usd));
     }
     return json({
       requestId: jobId,
       provider: provider.id,
-      status: (res.data && res.data.status) || 'submitted',
-      cost: res.data && res.data.cost != null ? res.data.cost : null,
+      status,
+      cost: numericUsd(res.data?.cost),
       base_price: model.cost ?? null,
       model: model.name,
       endpoint: model.endpoint,
@@ -109,12 +136,32 @@ export async function handleGeneration(request, env, path, url, ctx) {
     if (m && request.method === 'GET') {
       const provider = getProvider(m[1]);
       if (!provider) return json({ error: 'unknown provider' }, 404);
-      const id = decodeURIComponent(m[2]);
-      const res = await provider.poll(env, id);
-      if (res.status === 'completed' || res.status === 'failed' || res.status === 'canceled') {
-        bg(ctx, updateRun(env, provider.id, id, { status: res.status, output_urls: res.outputs || [] }));
+      const id = safeDecode(m[2]);
+      if (id === null) return json({ error: 'malformed job id' }, 400);
+      let res;
+      try {
+        res = await provider.poll(env, id);
+      } catch (e) {
+        return json({ status: 'processing', outputs: [], error: `Network error: ${String((e && e.message) || e)}`.slice(0, 300), provider: provider.id, requestId: id, detail: null }, 502);
       }
-      return json({ status: res.status, outputs: res.outputs || [], error: res.error || '', provider: provider.id, requestId: id, detail: res.raw?.detail || null }, res.ok ? 200 : 502);
+      // A terminal answer is always HTTP 200 — a dead job must reach the client
+      // as `failed`, not as a thrown request it keeps retrying forever.
+      const terminal = TERMINAL.has(res.status);
+      if (terminal) {
+        bg(ctx, (async () => {
+          const outputs = res.outputs || [];
+          await updateRun(env, provider.id, id, { status: res.status, ...(outputs.length && { output_urls: outputs }) }, { respectTerminal: true });
+          if (res.status !== 'completed' || !outputs.length || !env.MEDIA) return;
+          const run = await storedRun(env, provider.id, id);
+          if (!run) return;
+          const result = await archiveOutputs(env, provider.id, run.model, id, outputs, outputs, storedList(run.r2_keys_json));
+          if (result.errors.length) console.warn('automatic archive incomplete', { provider: provider.id, job: id, errors: result.errors.map((x) => x.error) });
+        })());
+      }
+      return json({
+        status: res.status, outputs: res.outputs || [], error: res.error || '',
+        provider: provider.id, requestId: id, detail: res.raw?.detail || null,
+      }, terminal || res.ok ? 200 : 502);
     }
   }
 
@@ -124,9 +171,10 @@ export async function handleGeneration(request, env, path, url, ctx) {
     if (m && request.method === 'POST') {
       const provider = getProvider(m[1]);
       if (!provider) return json({ error: 'unknown provider' }, 404);
-      const id = decodeURIComponent(m[2]);
+      const id = safeDecode(m[2]);
+      if (id === null) return json({ error: 'malformed job id' }, 400);
       const res = await provider.cancel(env, id);
-      if (res.status === 'canceled') bg(ctx, updateRun(env, provider.id, id, { status: 'canceled' }));
+      if (res.status === 'canceled') bg(ctx, updateRun(env, provider.id, id, { status: 'canceled' }, { respectTerminal: true }));
       return json({ ok: res.ok, status: res.status, raw: res.raw ?? null }, res.ok ? 200 : 502);
     }
   }
@@ -142,22 +190,10 @@ export async function handleGeneration(request, env, path, url, ctx) {
     if (!urls.length) return json({ error: 'urls[] required (max 10)' }, 400);
     const model = String(body.model || 'output');
     const jobId = String(body.jobId || '');
-    const saved = [], errors = [];
-    for (let i = 0; i < urls.length; i++) {
-      try {
-        saved.push(await archiveUrl(env, { url: urls[i], provider: provider.id, model, jobId, index: i }));
-      } catch (e) {
-        errors.push({ url: urls[i], error: String((e && e.message) || e).slice(0, 200) });
-      }
-    }
-    if (jobId) {
-      bg(ctx, updateRun(env, provider.id, jobId, {
-        status: errors.length && !saved.length ? 'save_failed' : 'succeeded',
-        output_urls: urls,
-        r2_keys: saved.map((s) => s.key),
-      }));
-    }
-    return json({ saved, errors });
+    const run = jobId && env.DB ? await storedRun(env, provider.id, jobId) : null;
+    const recorded = storedList(run?.output_urls_json);
+    return json(await archiveOutputs(env, provider.id, run?.model || model, jobId, urls,
+      recorded.length ? recorded : urls, storedList(run?.r2_keys_json)));
   }
 
   // ─── POST /api/estimate ───
@@ -171,17 +207,14 @@ export async function handleGeneration(request, env, path, url, ctx) {
     if (!model.dynamic_pricing && model.cost) {
       return json({ estimatedCost: model.cost, currency: model.cost_currency || 'USD', source: 'catalog' });
     }
-    if (provider.id === 'muapi' && model.estimate_endpoint) {
-      const schema = await schemaRow(env, provider.id, model.id);
-      const apiBody = buildApiBody(body.params || {}, schema);
-      const base = env.MUAPI_BASE_URL || 'https://api.muapi.ai/api/v1';
-      const res = await fetch(`${base.replace('/api/v1', '')}${model.estimate_endpoint}`, {
-        method: 'POST',
-        headers: { 'x-api-key': env.MUAPI_API_KEY || '', 'Content-Type': 'application/json' },
-        body: JSON.stringify(apiBody),
-      });
-      const data = await res.json().catch(() => null);
-      if (res.ok && data) return json({ ...data, source: 'live' });
+    // The adapter knows whether (and where) a live quote exists.
+    if (typeof provider.estimate === 'function') {
+      try {
+        const schema = await schemaRow(env, provider.id, model.id);
+        const live = await provider.estimate(env, model, buildApiBody(body.params || {}, schema));
+        const quoted = numericUsd(live?.data?.estimatedCost ?? live?.data?.cost);
+        if (live?.ok && quoted !== null) return json({ ...live.data, estimatedCost: quoted, source: 'live' });
+      } catch { /* fall back to the catalog price */ }
     }
     return json({ estimatedCost: model.cost || 0, currency: model.cost_currency || 'USD', source: 'catalog_base_price' });
   }

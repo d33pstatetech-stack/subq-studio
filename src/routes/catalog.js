@@ -5,11 +5,14 @@
  *   GET  /api/models/:provider/:id   one model + its parameter schema
  *   GET  /api/categories            distinct categories (optionally per provider)
  *   GET  /api/families              distinct families
+ *   GET  /api/providers             capability matrix
+ *   GET  /api/upscalers             models that accept an existing asset
+ *   GET  /api/catalog/status        sync state + progress per provider
  *   POST /api/sync                  re-harvest one or all provider catalogs
  */
-import { json, intParam, withCors } from '../lib/http.js';
+import { json, intParam, readJson, bg, safeDecode } from '../lib/http.js';
 import { getProvider, PROVIDER_IDS } from '../lib/providers.js';
-import { syncProvider } from '../lib/catalog.js';
+import { syncProvider, readCatalogMeta } from '../lib/catalog.js';
 import { mediaInputParams } from '../lib/params.js';
 
 // Names that mean "post-process an existing asset" rather than "generate".
@@ -28,7 +31,7 @@ function upscaleScore(row, inputParams) {
   return score;
 }
 
-export async function handleCatalog(request, env, path, url) {
+export async function handleCatalog(request, env, path, url, ctx) {
   // ─── GET /api/models ───
   if (path === '/api/models' && request.method === 'GET') {
     const provider = url.searchParams.get('provider');
@@ -43,6 +46,8 @@ export async function handleCatalog(request, env, path, url) {
     if (group) { conds.push('group_of = ?'); vals.push(group); }
     if (family) { conds.push('family = ?'); vals.push(family); }
     if (category) { conds.push('category = ?'); vals.push(category); }
+    // T-076: an unindexed LIKE '%q%' is fine at this catalog size; switch to
+    // FTS5 if the catalog ever grows past a few thousand rows.
     if (q) {
       conds.push('(name LIKE ? OR description LIKE ? OR id LIKE ? OR family LIKE ?)');
       const s = `%${q}%`; vals.push(s, s, s, s);
@@ -52,10 +57,13 @@ export async function handleCatalog(request, env, path, url) {
         `SELECT provider, id, name, description, category, family, group_of, cost, cost_currency, dynamic_pricing,
                 endpoint, playground_url, run_count, is_official, version_id
          FROM models WHERE ${conds.join(' AND ')}
-         ORDER BY run_count DESC, name ASC LIMIT ? OFFSET ?`
+         ORDER BY run_count DESC, name ASC, provider ASC, id ASC LIMIT ? OFFSET ?`
       ).bind(...vals, limit, offset).all();
       const total = await env.DB.prepare(`SELECT COUNT(*) AS c FROM models WHERE ${conds.join(' AND ')}`).bind(...vals).first();
-      return json({ models: results || [], total: total?.c || 0, limit, offset });
+      // The write signal travels with the list, so a partial sync is visible
+      // to the UI without a second request.
+      const sync = await readCatalogMeta(env, provider || null);
+      return json({ models: results || [], total: total?.c || 0, limit, offset, sync });
     } catch (e) {
       return json({ error: 'Catalog unavailable: ' + (e.message || 'unknown') }, 500);
     }
@@ -65,8 +73,9 @@ export async function handleCatalog(request, env, path, url) {
   {
     const m = path.match(/^\/api\/models\/([a-z0-9_-]+)\/(.+)$/);
     if (m && request.method === 'GET') {
-      const provider = decodeURIComponent(m[1]);
-      const id = decodeURIComponent(m[2]);
+      const provider = safeDecode(m[1]);
+      const id = safeDecode(m[2]);
+      if (provider === null || id === null) return json({ error: 'malformed model path' }, 400);
       if (!getProvider(provider)) return json({ error: 'unknown provider' }, 404);
       try {
         const model = await env.DB.prepare('SELECT * FROM models WHERE provider = ? AND id = ?').bind(provider, id).first();
@@ -87,9 +96,11 @@ export async function handleCatalog(request, env, path, url) {
   if ((path === '/api/categories' || path === '/api/families') && request.method === 'GET') {
     const col = path === '/api/categories' ? 'category' : 'family';
     const provider = url.searchParams.get('provider');
-    const where = `${col} IS NOT NULL AND ${col} != ''` + (provider ? ' AND provider = ?' : '');
-    const stmt = env.DB.prepare(`SELECT ${col} AS v, COUNT(*) AS c FROM models WHERE ${where} GROUP BY ${col} ORDER BY c DESC`);
-    const { results } = await (provider ? stmt.bind(provider) : stmt).all();
+    const group = url.searchParams.get('group');
+    const where = `is_active = 1 AND ${col} IS NOT NULL AND ${col} != ''` + (provider ? ' AND provider = ?' : '') + (group ? ' AND group_of = ?' : '');
+    const stmt = env.DB.prepare(`SELECT ${col} AS v, COUNT(*) AS c FROM models WHERE ${where} GROUP BY ${col} ORDER BY c DESC, v ASC`);
+    const args = [provider, group].filter(Boolean);
+    const { results } = await (args.length ? stmt.bind(...args) : stmt).all();
     return json({ [path === '/api/categories' ? 'categories' : 'families']: results || [] });
   }
 
@@ -105,6 +116,13 @@ export async function handleCatalog(request, env, path, url) {
         };
       }),
     });
+  }
+
+  // ─── GET /api/catalog/status ─── sync signal + progress, safe to poll.
+  if (path === '/api/catalog/status' && request.method === 'GET') {
+    const provider = url.searchParams.get('provider');
+    if (provider && !getProvider(provider)) return json({ error: 'unknown provider' }, 404);
+    return json({ providers: await readCatalogMeta(env, provider || null) });
   }
 
   // ─── GET /api/upscalers ─── models that can post-process an existing asset.
@@ -142,18 +160,33 @@ export async function handleCatalog(request, env, path, url) {
 
   // ─── POST /api/sync ───
   if (path === '/api/sync' && request.method === 'POST') {
-    let body = {};
-    try { body = await request.json(); } catch { /* all providers */ }
+    const parsed = await readJson(request);
+    const body = parsed && typeof parsed === 'object' ? parsed : {};
     const name = String(body.provider || '').toLowerCase();
     const targets = name ? [getProvider(name)] : PROVIDER_IDS.map(getProvider);
     if (targets.some((t) => !t)) return json({ error: 'unknown provider' }, 404);
+    const extra = {
+      extraModels: Array.isArray(body.extraModels) ? body.extraModels.map(String).slice(0, 100) : undefined,
+      maxModels: body.maxModels,
+      concurrency: body.concurrency,
+    };
+    // A long Replicate harvest can run after the response; the client polls
+    // GET /api/catalog/status for the signal and the progress counters.
+    if (body.background === true || body.background === '1' || body.background === 1) {
+      for (const p of targets) bg(ctx, syncProvider(env, p, extra));
+      return json({
+        ok: true, background: true, state: 'syncing',
+        providers: targets.map((p) => p.id),
+        status_url: '/api/catalog/status',
+      }, 202);
+    }
     const results = [];
     for (const p of targets) {
       try {
-        const res = await syncProvider(env, p);
+        const res = await syncProvider(env, p, extra);
         results.push({ provider: p.id, status: res.status, body: await res.json() });
       } catch (e) {
-        results.push({ provider: p.id, status: 500, body: { error: String(e.message || e) } });
+        results.push({ provider: p.id, status: 500, body: { error: String(e.message || e), sync_state: 'failed' } });
       }
     }
     if (targets.length === 1) return json(results[0].body, results[0].status);

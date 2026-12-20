@@ -25,7 +25,12 @@ subq-studio/
   src/
     index.js              Worker entry: route table, auth gate, SPA fallback
     lib/
-      http.js             JSON/CORS/auth, history writers, R2 archiver + range serving
+      access.js           Cloudflare Access JWT verification (JWKS, iss/aud/exp) + auth mode
+      http.js             JSON/CORS/CSP, body caps, history writers, R2 archiver + range serving
+      body.js             capped streaming reader for uploads
+      history.js          run cost resolution
+      stats.js            one aggregate shape for /api/history/stats and /api/overview
+      util.js             base-URL/endpoint joining, bounded concurrency
       providers.js        the Provider interface + status normalisation
       providers/
         muapi.js          x-api-key, request_id, detail-nested errors
@@ -73,8 +78,11 @@ which provider produced the job.
 | Enhancer | `llm_config`, `prompt_guides`, `prompts` (legacy) |
 | Dashboard | `balance_cache`, `manual_balances` |
 
-R2 (`MEDIA`) holds every generated asset, upload and archived output under
-`<provider>/<yyyymmdd>/<model>-<time>-<job>-<n>.<ext>`.
+R2 (`MEDIA`) is the only asset store. Uploads go under `uploads/`; generated
+outputs are saved under `<provider>/jobs/<job-hash>/<output-index>.<ext>` when
+an API poll observes completion. History and Results prefer the archived copy.
+If the browser leaves before completion, reopen Generate to resume checking the
+known job in that tab. This Worker does not independently poll abandoned jobs.
 
 ### Pipeline queue (upscale / enhance chains)
 
@@ -90,9 +98,16 @@ Any output can be chained through upscalers or enhancers:
    prompt, rating and output like any other run. The final output is archived
    to R2 automatically.
 
+Each stage may declare a required prompt (the upscale dialog collects it per
+stage). Polling uses one shared policy everywhere (`client/src/lib/hooks.ts`):
+exponential backoff, a 30-minute ceiling, a consecutive-failure cap, and a
+pause while the tab is hidden.
+
 The queue is client-driven because the Worker is request-driven and the poll
 loop already is; a server queue would need a Durable Object or cron trigger.
-Closing the tab pauses the queue and it resumes on the next load.
+Closing the tab pauses the queue and it resumes on the next load at the first
+incomplete stage — a stage that already produced output is never re-submitted
+or paid for twice, and an in-flight job is polled rather than restarted.
 
 ## Setup
 
@@ -104,7 +119,8 @@ cp .dev.vars.example .dev.vars          # fill in provider keys
 # one-time Cloudflare resources
 npx wrangler d1 create subq-studio       # paste database_id into wrangler.toml
 npx wrangler r2 bucket create subq-studio-assets
-npm run db:migrate:remote
+npm run db:migrate:remote                # applies every numbered file once (schema_migrations ledger)
+npm run db:migrate:status                # ledger + pending files
 
 # local
 npm run db:migrate:local
@@ -115,39 +131,96 @@ npx wrangler dev                       # http://127.0.0.1:8787
 npm run build:client && npx wrangler deploy
 ```
 
+`npm run db:migrate:local|remote` is `scripts/migrate.mjs`: it applies every
+`migrations/NNNN_*.sql` in numeric order, records the checksum in
+`schema_migrations`, and refuses to re-apply or silently accept an edited
+migration. `npm run db:migrate:dry-run` shows the plan without touching a
+database.
+
 Secrets (never in `wrangler.toml`): `MUAPI_API_KEY`, `REPLICATE_API_TOKEN`,
 `WAVESPEED_API_KEY`, `OPENROUTER_API_KEY`, `VENICE_API_KEY`, `EXPLABS_API_KEY`,
 `HUGGINGFACE_API_KEY`, `CIVITAI_API_KEY`, `JEV_API_KEY`,
-`R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY` (plus `R2_ACCOUNT_ID` as a var).
+`R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY` (plus `R2_ACCOUNT_ID` / `R2_BUCKET`
+vars). Access gating uses the vars `CF_ACCESS_TEAM_DOMAIN` and `CF_ACCESS_AUD`;
+`AUTH_MODE=open` disables the Worker's own gate for an unprotected LAN
+deployment and is surfaced by `/api/health` and a warning banner in the SPA.
+
+### Legacy import
+
+The six pre-consolidation D1 databases can be folded in without network access:
+
+```bash
+npx wrangler d1 export <legacy-db> --remote --output=legacy-exports/<legacy-db>.sql
+node scripts/import-legacy.mjs --from ./legacy-exports --out ./legacy-import.sql
+npx wrangler d1 execute subq-studio --remote --file=legacy-import.sql
+```
+
+`scripts/import-legacy.mjs` is idempotent (`INSERT OR REPLACE` / `INSERT OR IGNORE`)
+and also seeds the conservative `lora_library` and `prompt_guides` rows
+(`scripts/seed-data.mjs`), which otherwise ship empty.
 
 ## Verify
 
 ```bash
-npm test                               # worker unit tests
-npm --prefix client test               # SPA render + queue tests (vitest + jsdom)
+npm test                               # worker unit + route tests (node:sqlite D1 shim + in-memory R2)
+npm --prefix client test               # SPA render, primitives, queue + core tests (vitest + jsdom)
 npm --prefix client run typecheck
-scripts/smoke-local.sh                 # end-to-end against local D1/R2
+scripts/smoke-local.sh                 # end-to-end against local D1/R2 (needs workerd; see below)
 ```
+
+`scripts/smoke-local.sh` and `wrangler dev` need a working `workerd`, which is
+not available on every host (on some Windows images `workerd.exe` fails to
+start with a missing-DLL error). `npm test` does not need it: the Worker's
+`fetch()` handler is exercised against `test/helpers/bindings.js`, a
+`node:sqlite`-backed D1 shim plus an in-memory R2 bucket, so route-level tests
+run anywhere Node 22+ is installed.
 
 ## API
 
 Everything is under `/api` and protected by Cloudflare Access in production
 (localhost bypasses in dev). Highlights:
 
-- `GET /api/models?provider=&group=&q=` · `GET /api/models/:provider/:id` · `POST /api/sync`
+- `GET /api/models?provider=&group=&category=&q=&limit=&offset=` · `GET /api/models/:provider/:id` · `POST /api/sync` (`background:true` for long harvests) · `GET /api/catalog/status`
 - `GET /api/upscalers` · `POST /api/generate` · `GET /api/predictions/:provider/:id` · `POST /api/predictions/:provider/:id/cancel`
 - `POST /api/outputs/save` · `POST /api/estimate`
-- `POST /api/enhance` (SSE) · `POST /api/optimize` · `GET|PUT /api/llm-config` · `GET /api/guides`
-- `GET /api/history/{runs,enhancements,stats,model-stats}` · `POST /api/history/{rate,link}`
+- `POST /api/enhance` (SSE) · `POST /api/optimize` · `GET|PUT /api/llm-config` · `POST /api/llm-config/test` · `GET /api/guides`
+- `GET /api/history/{runs,enhancements,stats,model-stats}` · `POST /api/history/{rate,link}` · `DELETE /api/history/runs/:id` · `PATCH /api/history/runs/:id`
 - `POST /api/lora/resolve` · `GET /api/loras/{library,verifications,evidence,custom}`
-- `GET /api/storage/{list,usage,file}` · `POST /api/storage/{upload,resolve}` · `DELETE /api/storage/object`
+- `GET /api/storage/{list,usage,file}` · `POST /api/storage/{upload,resolve}` · `DELETE /api/storage/object` (uploads always land under `uploads/`, refuse silent overwrite and SVG)
 - `GET /api/balance[/:provider]` · `PUT /api/balance/:provider` · `GET /api/overview`
 - `GET /api/health` · `GET /api/hf/file` · `POST /api/judge[/log]`
 
+`/api/history/runs` accepts `since`/`until` (UTC timestamps), `rated`/`unrated`,
+`min_rating`, `order`, `model_like`, and returns the extracted `prompt` next to
+`input_preview`. Replicate catalog sync harvests one request per curated
+collection (models arrive with their full `latest_version` schema), so a full
+~1000-model harvest stays inside the Workers free-plan subrequest budget; the
+default cap is 1000 (`REPLICATE_SYNC_MAX_MODELS`).
+
 ## Security
 
-- Cloudflare Access in front of the Worker; the Worker re-checks
-  `Cf-Access-Jwt-Assertion` on every protected route as defense in depth.
-- Keys live only in Worker secrets and never reach the browser.
-- LAN deployments: bind behind Access or a trusted reverse proxy; never
-  port-forward the Worker directly.
+- A Cloudflare Access application (`subq-studio`, self-hosted on
+  `subq-studio.d33pstatetech.workers.dev/*`) gates the whole hostname at the
+  edge; its policy allows only the owner's email addresses. The Worker
+  verifies the Access JWT on every protected route: RS256 signature against
+  the team JWKS (`https://<team>/cdn-cgi/access/certs`), issuer, audience
+  (`CF_ACCESS_AUD`), expiry and not-before. Remembering that a
+  header was present is not authentication. A deployment without
+  `CF_ACCESS_TEAM_DOMAIN`/`CF_ACCESS_AUD` fails closed unless `AUTH_MODE=open`
+  is set explicitly (reported by `/api/health` and shown as a banner in the SPA).
+- CORS is same-origin by default with an `ALLOWED_ORIGINS` allow-list — never a
+  wildcard. Security headers (CSP, `X-Frame-Options: DENY`, `nosniff`,
+  `Referrer-Policy`, `Permissions-Policy`, COOP) are applied to API and SPA
+  responses (`run_worker_first` routes assets through the Worker).
+- Request bodies are capped (1 MB JSON, 100 MB uploads with a streaming counter),
+  the output archiver refuses private/loopback/IP-literal/non-https URLs and
+  streams through a byte cap, and uploads are namespaced under `uploads/` with a
+  type allow-list and overwrite guard.
+- Provider URLs returned by generation are treated as untrusted input: history
+  and results prefer the archived R2 copy when one exists.
+- Keys live only in Worker secrets and never reach the browser. LLM override
+  keys entered in Settings are stored in D1 in plaintext (single-operator
+  studio); prefer the named Worker secrets.
+- LAN deployments: use `AUTH_MODE=open` behind a trusted network, or put
+  Cloudflare Access in front of a custom domain and set `workers_dev = false`
+  so the public `*.workers.dev` hostname cannot bypass the edge gate.

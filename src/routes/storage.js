@@ -4,17 +4,61 @@
  *   GET    /api/storage/list      ?prefix=&recursive=1&delimiter=/&cursor=
  *   GET    /api/storage/usage
  *   GET    /api/storage/file      ?key=    (range-capable, for <video>)
- *   POST   /api/storage/upload    ?key=    raw bytes
+ *   POST   /api/storage/upload    ?key=    raw bytes, always under uploads/
  *   POST   /api/storage/resolve   {key}    -> provider-hosted URL or presigned URL
  *   DELETE /api/storage/object    ?key=
  */
 import { json, readJson, serveR2Object } from '../lib/http.js';
 import { getProvider } from '../lib/providers.js';
 import { r2PresignGet } from '../lib/r2-presign.js';
+import { readCappedBody } from '../lib/body.js';
 
 const FREE_TIER_BYTES = 10737418240; // 10 GB
 const USAGE_TTL_MS = 5 * 60 * 1000;
 let usageCache = { at: 0, data: null };
+
+/** Worker-side upload ceiling (the presigned flow exists for anything bigger). */
+export const MAX_UPLOAD_BYTES = 100 * 1024 * 1024;
+const UPLOAD_NAMESPACE = 'uploads';
+const MAX_KEY_LENGTH = 512;
+
+/** Media families an upload may declare. SVG is excluded: it can carry script. */
+const ALLOWED_TYPE_PREFIXES = ['image/', 'video/', 'audio/', 'model/'];
+const ALLOWED_EXACT_TYPES = new Set(['application/octet-stream', 'application/zip', 'application/json', 'text/plain']);
+const BINARY_EXTENSIONS = new Set([
+  'png', 'jpg', 'jpeg', 'webp', 'gif', 'avif', 'bmp', 'mp4', 'webm', 'mov', 'm4v', 'mkv',
+  'mp3', 'wav', 'ogg', 'm4a', 'flac', 'glb', 'gltf', 'safetensors', 'ckpt', 'pth', 'bin', 'zip', 'json', 'txt',
+]);
+
+/**
+ * Every upload lands under `uploads/`, so a client can never write into the
+ * archiver's `<provider>/<yyyymmdd>/…` namespace and can never collide with an
+ * archived asset. Returns the normalised key, or null when it is unusable.
+ */
+export function normaliseUploadKey(raw) {
+  const cleaned = String(raw || '').replace(/\\/g, '/').replace(/^\/+/, '').trim();
+  if (!cleaned) return null;
+  const segments = cleaned.split('/').filter(Boolean);
+  if (!segments.length) return null;
+  if (segments.some((s) => s === '.' || s === '..' || /[\u0000-\u001f]/.test(s))) return null;
+  if (segments[0].toLowerCase() !== UPLOAD_NAMESPACE) segments.unshift(UPLOAD_NAMESPACE);
+  const key = segments.join('/');
+  return key.length > MAX_KEY_LENGTH ? null : key;
+}
+
+/** null when the declared type is acceptable for an upload, else a reason. */
+export function checkUploadType(contentType, key) {
+  const type = String(contentType || '').split(';')[0].trim().toLowerCase() || 'application/octet-stream';
+  if (/^image\/svg/.test(type)) return 'SVG uploads are refused (they can carry script)';
+  if (ALLOWED_TYPE_PREFIXES.some((p) => type.startsWith(p))) return null;
+  if (type === 'application/octet-stream') {
+    const m = String(key || '').split('?')[0].match(/\.([a-z0-9]{2,6})$/i);
+    if (m && BINARY_EXTENSIONS.has(m[1].toLowerCase())) return null;
+    return 'application/octet-stream needs a recognised media or weight extension';
+  }
+  if (ALLOWED_EXACT_TYPES.has(type)) return null;
+  return `content type ${type} is not accepted for uploads`;
+}
 
 export async function handleStorage(request, env, path, url) {
   if (path === '/api/storage/list' && request.method === 'GET') {
@@ -57,20 +101,27 @@ export async function handleStorage(request, env, path, url) {
 
   if (path === '/api/storage/upload' && request.method === 'POST') {
     if (!env.MEDIA) return json({ configured: false }, 500);
-    const key = (url.searchParams.get('key') || '').replace(/^\/+/, '').slice(0, 512);
-    if (!key) return json({ error: 'key query param required' }, 400);
-    const ct = request.headers.get('content-type') || 'application/octet-stream';
-    const buf = await request.arrayBuffer();
-    if (!buf || buf.byteLength === 0) return json({ error: 'empty body' }, 400);
-    if (buf.byteLength > 100 * 1024 * 1024) return json({ error: 'file too large for Worker upload (100MB cap); use presigned URL flow' }, 413);
-    await env.MEDIA.put(key, buf, { httpMetadata: { contentType: ct } });
-    return json({ ok: true, key, size: buf.byteLength });
+    const key = normaliseUploadKey(url.searchParams.get('key'));
+    if (!key) return json({ error: 'key query param required (letters, digits, . _ - and / only)' }, 400);
+    const ct = (request.headers.get('content-type') || 'application/octet-stream').split(';')[0].trim().toLowerCase();
+    const typeProblem = checkUploadType(ct, key);
+    if (typeProblem) return json({ error: typeProblem }, 415);
+    // Size is checked from Content-Length *and* while reading, because a
+    // chunked upload declares nothing.
+    const bytes = await readCappedBody(request, MAX_UPLOAD_BYTES);
+    if (!bytes.byteLength) return json({ error: 'empty body' }, 400);
+    const existing = await env.MEDIA.head(key);
+    if (existing && url.searchParams.get('overwrite') !== '1') {
+      return json({ error: 'key already exists; pass ?overwrite=1 to replace it', key, exists: true, size: existing.size }, 409);
+    }
+    await env.MEDIA.put(key, bytes, { httpMetadata: { contentType: ct } });
+    return json({ ok: true, key, size: bytes.byteLength, contentType: ct });
   }
 
   /**
    * Resolve an R2 key into something an upstream provider can fetch.
    * Preference order:
-   *   1. Ask the target provider to ingest the bytes (MuAPI has an upload API).
+   *   1. Ask the target provider to ingest the bytes (the adapter decides).
    *   2. Presign a GET URL against R2 (WaveSpeed can pull from any public URL).
    *   3. A data URI for small files when neither is possible.
    */
@@ -85,15 +136,12 @@ export async function handleStorage(request, env, path, url) {
     const obj = await env.MEDIA.get(key);
     if (!obj) return json({ error: 'not found' }, 404);
 
-    if (provider.id === 'muapi' && typeof provider.upload === 'function' && env.MUAPI_API_KEY) {
-      if (obj.size > 100 * 1024 * 1024) return json({ error: 'file too large (100MB cap)' }, 413);
+    if (typeof provider.resolveUpload === 'function') {
       try {
-        const ct = obj.httpMetadata?.contentType || 'application/octet-stream';
-        const file = new File([await obj.arrayBuffer()], key.split('/').pop(), { type: ct });
-        const uploaded = await provider.upload(env, file);
-        return json({ url: uploaded, key, via: 'muapi-upload' });
+        const uploaded = await provider.resolveUpload(env, obj, key);
+        if (uploaded && uploaded.url) return json({ url: uploaded.url, key, via: uploaded.via });
       } catch (e) {
-        return json({ error: String(e.message || e) }, 502);
+        return json({ error: String((e && e.message) || e) }, e && e.status === 413 ? 413 : 502);
       }
     }
     if (env.R2_ACCESS_KEY_ID && env.R2_SECRET_ACCESS_KEY && env.R2_ACCOUNT_ID) {

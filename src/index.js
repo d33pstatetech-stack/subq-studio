@@ -16,8 +16,13 @@
  *   misc      /api/health, /api/hf/file, /api/judge[/log]
  *
  * Everything else is served by the [assets] binding (the SPA).
+ *
+ * Auth: every /api route except /api/health requires a verified Cloudflare
+ * Access JWT (src/lib/access.js). /api/health stays public but answers a
+ * reduced payload to unauthenticated callers.
  */
-import { json, withCors, isAccessAuthenticated } from './lib/http.js';
+import { json, withCors, withSecurityHeaders } from './lib/http.js';
+import { authenticate } from './lib/access.js';
 import { getProvider } from './lib/providers.js';
 import { handleCatalog } from './routes/catalog.js';
 import { handleGeneration } from './routes/generate.js';
@@ -28,27 +33,49 @@ import { handleStorage } from './routes/storage.js';
 import { handleBalances } from './routes/balance.js';
 import { handleMisc } from './routes/misc.js';
 
-// Every route that spends money, writes data or reads user content needs auth.
-// Health is deliberately open; localhost bypasses in dev.
-const PROTECTED_PREFIXES = [
-  '/api/generate', '/api/predictions', '/api/outputs', '/api/estimate', '/api/sync',
-  '/api/history', '/api/enhance', '/api/optimize', '/api/prompts', '/api/llm-config',
-  '/api/guides', '/api/lora', '/api/loras', '/api/storage', '/api/balance', '/api/overview',
-  '/api/judge', '/api/hf', '/api/replicate', '/api/upscalers',
-];
-
 const ROUTES = [handleCatalog, handleGeneration, handleHistory, handleEnhance, handleLoras, handleStorage, handleBalances, handleMisc];
+
+const UNAUTHENTICATED = new Set(['/api/health']);
+
+/**
+ * A Response returned by the ASSETS binding or an upstream fetch can have
+ * immutable headers; mutating them throws. Copy it into a fresh Response when
+ * that happens (the body stream is only ever consumed once, by the caller).
+ */
+function asMutable(res) {
+  if (!res) return res;
+  try {
+    res.headers.set('x-subq-probe', '1');
+    res.headers.delete('x-subq-probe');
+    return res;
+  } catch {
+    return new Response(res.body, { status: res.status, statusText: res.statusText, headers: res.headers });
+  }
+}
+
+function finish(res, request, env) {
+  const out = asMutable(res);
+  withCors(out, request, env);
+  return withSecurityHeaders(out);
+}
 
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
     const path = url.pathname;
 
-    if (request.method === 'OPTIONS') return new Response(null, { headers: withCors(new Response(null)).headers });
+    if (request.method === 'OPTIONS') {
+      return finish(new Response(null, { status: 204 }), request, env);
+    }
 
     if (path.startsWith('/api/')) {
-      if (PROTECTED_PREFIXES.some((p) => path.startsWith(p)) && !isAccessAuthenticated(request)) {
-        return withCors(json({ error: 'Authentication required', message: 'Protected by Cloudflare Access' }, 401));
+      const auth = await authenticate(request, env);
+      if (!auth.ok && !UNAUTHENTICATED.has(path)) {
+        return finish(json({
+          error: 'Authentication required',
+          message: auth.reason || 'Protected by Cloudflare Access',
+          mode: auth.mode,
+        }, 401), request, env);
       }
       try {
         // Replicate's generic passthrough has to run before the specific routes.
@@ -59,38 +86,41 @@ export default {
             request.method, request.headers,
             request.method === 'GET' || request.method === 'HEAD' ? '' : await request.text(),
           );
-          return withCors(json(r.data, r.status));
+          return finish(json(r.data, r.status), request, env);
         }
         for (const route of ROUTES) {
-          const res = await route(request, env, path, url, ctx);
-          if (res) return withCors(res);
+          const res = await route(request, env, path, url, ctx, auth);
+          if (res) return finish(res, request, env);
         }
-        return withCors(json({ error: 'Not found' }, 404));
+        return finish(json({ error: 'Not found' }, 404), request, env);
       } catch (err) {
-        console.error(err);
-        return withCors(json({ error: String((err && err.message) || err) }, 500));
+        const status = Number(err && err.status) || 500;
+        if (status >= 500) console.error(err);
+        return finish(json({ error: status === 413 ? 'Payload too large' : 'Internal error', message: String((err && err.message) || err) }, status), request, env);
       }
     }
 
     // Static assets (the SPA), served by Cloudflare's asset pipeline.
+    // `run_worker_first = true` in wrangler.toml routes asset requests through
+    // here too, so the SPA gets the same security headers and CSP.
     if (env.ASSETS) {
-      let res = null
-      try { res = await env.ASSETS.fetch(request) } catch { res = null } // a miss throws in some runtimes
-      if (res && (res.status !== 404 || request.method !== 'GET')) return res
+      let res = null;
+      try { res = await env.ASSETS.fetch(request); } catch { res = null; } // a miss throws in some runtimes
+      if (res && (res.status !== 404 || request.method !== 'GET')) return finish(res, request, env);
       // SPA fallback, explicit rather than relying on the runtime's
       // not_found_handling: an unmatched navigation path serves index.html.
-      const accept = request.headers.get('Accept') || ''
+      const accept = request.headers.get('Accept') || '';
       if (request.method === 'GET' && accept.includes('text/html')) {
         try {
-          const indexUrl = new URL(request.url)
-          indexUrl.pathname = '/'
-          indexUrl.search = ''
-          const indexRes = await env.ASSETS.fetch(new Request(indexUrl.toString(), { headers: request.headers }))
-          if (indexRes) return indexRes
+          const indexUrl = new URL(request.url);
+          indexUrl.pathname = '/';
+          indexUrl.search = '';
+          const indexRes = await env.ASSETS.fetch(new Request(indexUrl.toString(), { headers: request.headers }));
+          if (indexRes) return finish(indexRes, request, env);
         } catch { /* fall through */ }
       }
-      if (res) return res
+      if (res) return finish(res, request, env);
     }
-    return new Response('Not found', { status: 404 })
+    return finish(new Response('Not found', { status: 404, headers: { 'Content-Type': 'text/plain; charset=utf-8' } }), request, env);
   },
 };

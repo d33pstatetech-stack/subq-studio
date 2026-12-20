@@ -1,16 +1,23 @@
 /**
  * Balance / overview routes: the dashboard's job, folded into the studio.
  *
- *   GET /api/balance              all providers
+ *   GET /api/balance              all providers (fetched in parallel)
  *   GET /api/balance/:provider    ?refresh=1
  *   PUT /api/balance/:provider    {value, note} manual fallback (replicate)
- *   GET /api/overview             links + provider status, one round trip
+ *   GET /api/overview             links + provider status + the shared stats
  */
 import { json, readJson } from '../lib/http.js';
 import { PROVIDER_IDS, getProvider } from '../lib/providers.js';
+import { statsResponse } from '../lib/stats.js';
 
-const CACHE_TTL_MS = 10 * 60 * 1000;
-const BALANCEABLE = ['muapi', 'wavespeed', 'replicate'];
+const CACHE_TTL_MS = 10 * 60 * 1000;   // D1 cache: one live fetch per 10 minutes
+const ISOLATE_TTL_MS = 30 * 1000;     // per-isolate cache: one D1 read per 30s
+const isolateCache = new Map();       // provider -> { at, data }
+
+const balanceable = () => PROVIDER_IDS.filter((id) => {
+  const p = getProvider(id);
+  return p && typeof p.balance === 'function';
+});
 
 async function readCache(env, provider) {
   try {
@@ -28,65 +35,41 @@ async function writeCache(env, provider, data) {
   } catch { /* cache is best effort */ }
 }
 
-async function readManual(env, provider) {
-  try {
-    return await env.DB.prepare('SELECT value, note, updated_at FROM manual_balances WHERE provider=?').bind(provider).first();
-  } catch { return null; }
-}
-
-async function fetchMuapi(env) {
-  const key = env.MUAPI_API_KEY || '';
-  if (!key) return { provider: 'muapi', source: 'unconfigured', balance: null, hint: 'Set MUAPI_API_KEY' };
-  try {
-    const r = await fetch('https://api.muapi.ai/api/v1/account/balance', { headers: { 'x-api-key': key } });
-    const j = await r.json().catch(() => ({}));
-    if (!r.ok) return { provider: 'muapi', source: 'live', balance: null, error: j.message || `HTTP ${r.status}` };
-    const balance = typeof j.balance === 'number' ? j.balance : (j.data && j.data.balance) ?? null;
-    return { provider: 'muapi', source: 'live', balance, currency: 'credits/USD', asOf: new Date().toISOString() };
-  } catch (e) {
-    return { provider: 'muapi', source: 'live', balance: null, error: String(e.message || e) };
-  }
-}
-
-async function fetchReplicate(env) {
-  const token = env.REPLICATE_API_TOKEN || '';
-  const manual = await readManual(env, 'replicate');
-  if (!token) {
-    return { provider: 'replicate', source: manual ? 'manual' : 'unconfigured', manual, billingUrl: 'https://replicate.com/account/billing', hint: 'No public balance API; set a manual value or REPLICATE_API_TOKEN for a token check.' };
-  }
-  try {
-    const r = await fetch('https://api.replicate.com/v1/account', { headers: { Authorization: 'Bearer ' + token } });
-    const j = await r.json().catch(() => ({}));
-    if (!r.ok) return { provider: 'replicate', source: 'live-error', tokenValid: false, manual, error: j.detail || `HTTP ${r.status}`, billingUrl: 'https://replicate.com/account/billing' };
-    return { provider: 'replicate', source: manual ? 'manual' : 'token-valid', tokenValid: true, username: j.username || j.name || null, manual, billingUrl: 'https://replicate.com/account/billing', note: 'No public balance API; enter balance manually from the billing page.' };
-  } catch (e) {
-    return { provider: 'replicate', source: 'live-error', tokenValid: null, manual, error: String(e.message || e), billingUrl: 'https://replicate.com/account/billing' };
-  }
-}
-
 async function fetchProvider(env, id, refresh) {
+  const provider = getProvider(id);
+  if (!provider || typeof provider.balance !== 'function') {
+    return { provider: id, source: 'unsupported', balance: null, error: 'this provider exposes no balance API' };
+  }
+  if (!refresh) {
+    const hit = isolateCache.get(id);
+    if (hit && Date.now() - hit.at < ISOLATE_TTL_MS) return { ...hit.data, cached: true };
+  }
   const cached = await readCache(env, id);
-  if (cached && cached.fresh && !refresh) return { ...cached.data, cached: true };
-  let data;
-  if (id === 'muapi') data = await fetchMuapi(env);
-  else if (id === 'wavespeed') data = await getProvider('wavespeed').balance(env);
-  else if (id === 'replicate') data = await fetchReplicate(env);
-  else data = { provider: id, error: 'unknown provider' };
+  if (cached && cached.fresh && !refresh) {
+    isolateCache.set(id, { at: Date.now(), data: cached.data });
+    return { ...cached.data, cached: true };
+  }
+  // The adapter owns the upstream call (MuAPI credits, WaveSpeed balance,
+  // Replicate token check + manual value).
+  const data = await provider.balance(env);
   if (data.source === 'live' || data.source === 'token-valid') await writeCache(env, id, data);
+  isolateCache.set(id, { at: Date.now(), data });
   return { ...data, cached: false };
 }
 
 export async function handleBalances(request, env, path, url) {
   if (path === '/api/balance' && request.method === 'GET') {
     const refresh = url.searchParams.get('refresh') === '1';
+    const ids = balanceable();
+    const results = await Promise.all(ids.map((p) => fetchProvider(env, p, refresh)));
     const out = {};
-    for (const p of BALANCEABLE) out[p] = await fetchProvider(env, p, refresh);
+    ids.forEach((id, i) => { out[id] = results[i]; });
     return json({ balances: out });
   }
   const m = path.match(/^\/api\/balance\/([a-z]+)$/);
   if (m) {
     const provider = m[1];
-    if (!BALANCEABLE.includes(provider)) return json({ error: 'unknown provider' }, 404);
+    if (!balanceable().includes(provider)) return json({ error: 'unknown provider' }, 404);
     if (request.method === 'GET') return json(await fetchProvider(env, provider, url.searchParams.get('refresh') === '1'));
     if (request.method === 'PUT') {
       const body = await readJson(request);
@@ -96,18 +79,17 @@ export async function handleBalances(request, env, path, url) {
       await env.DB.prepare("INSERT OR REPLACE INTO manual_balances (provider, value, note, updated_at) VALUES (?, ?, ?, datetime('now'))")
         .bind(provider, value, String(body.note || '').slice(0, 500)).run();
       try { await env.DB.prepare('DELETE FROM balance_cache WHERE provider=?').bind(provider).run(); } catch { /* ignore */ }
+      isolateCache.delete(provider);
       return json({ ok: true });
     }
   }
 
   // ─── GET /api/overview ─── one call for the app shell
   if (path === '/api/overview' && request.method === 'GET') {
+    // The numbers come from the same source as /api/history/stats.
+    const statsRes = await statsResponse(env);
     let stats = {};
-    try {
-      stats = await env.DB.prepare(
-        'SELECT (SELECT COUNT(*) FROM runs) AS runs, (SELECT COUNT(*) FROM runs WHERE r2_keys_json != \'[]\') AS archived, (SELECT COUNT(*) FROM enhancements) AS enhancements, (SELECT COUNT(*) FROM lora_library) AS loras'
-      ).first() || {};
-    } catch { stats = {}; }
+    try { stats = await statsRes.json(); } catch { stats = {}; }
     return json({
       providers: PROVIDER_IDS.map((id) => {
         const p = getProvider(id);

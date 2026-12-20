@@ -43,12 +43,12 @@ export function buildApiBody(params, schema) {
   const body = {};
   for (const [k, v] of Object.entries(params || {})) {
     if (v === undefined || v === '' || (Array.isArray(v) && v.length === 0)) continue;
-    if (k === 'lora_list' || k === 'loras') {
+    const spec = schema ? schema[k] : null;
+    if ((k === 'lora_list' || k === 'loras') && (!spec || spec.type === 'array')) {
       const norm = normalizeLoraItems(v);
-      if (norm.length) body[k] = norm;
+      if (norm.length) body[k] = spec?.items?.type === 'string' ? norm.map((item) => item.path) : norm;
       continue;
     }
-    const spec = schema ? schema[k] : null;
     if (spec) {
       if (spec.type === 'number') {
         const n = typeof v === 'string' ? Number(v) : v;

@@ -8,12 +8,15 @@
  * Errors nest, e.g. detail = { error: { code, message } }. They are flattened
  * here once instead of in every route.
  */
-import { normalizeStatus } from '../providers.js';
+import { normalizeStatus, upstreamFailure } from '../providers.js';
+import { normalizeMuapiCatalog } from '../catalog.js';
+import { baseUrl as envBase, joinEndpoint } from '../util.js';
 
 const BASE = 'https://api.muapi.ai/api/v1';
 const OPENAPI_URL = 'https://api.muapi.ai/openapi.json';
 const MUAPI_FAIL = ['failed', 'error', 'canceled', 'cancelled', 'timeout'];
 const MUAPI_DONE = ['completed', 'succeeded', 'success'];
+const MAX_UPLOAD_BYTES = 100 * 1024 * 1024;
 
 /** Flatten MuAPI's nested error shapes into one readable line. */
 export function flattenMuapiError(raw, status = 0) {
@@ -35,24 +38,72 @@ export function flattenMuapiError(raw, status = 0) {
   }
 }
 
-/** Recursively pull media URLs out of whatever MuAPI returns. */
+/* ─────────────────────────── output extraction ───────────────────────────
+   The walk is a fallback for undocumented shapes. It must never return an
+   echo of what we sent: "Use as input", upscale and archiving all trust it. */
+
+const OUTPUT_KEYS = ['outputs', 'output_urls', 'output', 'output_url'];
+
+/** Fields that describe the job, never its result. */
+const SKIP_KEY_RE = /^(status|state|error|errors|detail|message|msg|code|request_id|task_id|job_id|id|model|cost|price|credits|usage|created_at|updated_at|started_at|completed_at|duration|width|height|seed|webhook|webhook_url|timings|logs|metrics|progress|prompt|negative_prompt|aspect_ratio|resolution)$/i;
+/** Names that mean "an input we were given". */
+const INPUT_KEY_RE = /(^|[_-])(input|inputs|prompt|source|origin|original|init|reference|ref|mask|start|first[_-]?frame|last[_-]?frame|thumbnail|preview|cover|avatar|character)([_-]|$)/i;
+
+/** True when a key echoes an input (or job metadata) rather than a result. */
+export function isMuapiInputKey(key) {
+  const k = String(key || '').toLowerCase();
+  if (SKIP_KEY_RE.test(k)) return true;
+  if (INPUT_KEY_RE.test(k)) return true;
+  // `image_url`, `video_url`, `mask_url`… are inputs; `output_url` is not.
+  if (/_url$/.test(k) && !/(output|result|generated|download|final)/.test(k)) return true;
+  return false;
+}
+
+const isUrl = (v) => typeof v === 'string' && /^https?:\/\//i.test(v);
+
+function collectUrls(value, out = [], depth = 0) {
+  if (value == null || depth > 5) return out;
+  if (isUrl(value)) { out.push(value); return out; }
+  if (Array.isArray(value)) { for (const v of value) collectUrls(v, out, depth + 1); return out; }
+  if (typeof value === 'object') {
+    for (const [k, v] of Object.entries(value)) {
+      if (isMuapiInputKey(k)) continue;
+      collectUrls(v, out, depth + 1);
+    }
+  }
+  return out;
+}
+
+/** Pull the generated media URLs out of whatever MuAPI returns. */
 export function extractMuapiOutputs(data) {
   if (!data) return [];
-  const direct = data.outputs || data.output_urls || data.output;
-  if (Array.isArray(direct)) return direct.flat(3).filter((u) => typeof u === 'string');
-  if (typeof direct === 'string') return [direct];
+  const containers = [data, data.detail, data.data]
+    .filter((c) => c && typeof c === 'object' && !Array.isArray(c));
+  // 1. explicit output fields win outright.
+  for (const c of containers) {
+    for (const key of OUTPUT_KEYS) {
+      if (!(key in c)) continue;
+      const urls = [...new Set(collectUrls(c[key]))];
+      if (urls.length) return urls.slice(0, 20);
+    }
+  }
+  // 2. otherwise walk the media-ish keys, skipping inputs and job metadata.
+  //    Container keys (`result`, `artifacts`, …) are still descended into so
+  //    a nested generated media field is found; a URL is only collected under
+  //    a media-ish key, never from an arbitrary string.
   const found = [];
-  const walk = (v) => {
-    if (!v) return;
-    if (typeof v === 'string') { if (/^https?:\/\//.test(v)) found.push(v); return; }
-    if (Array.isArray(v)) { v.forEach(walk); return; }
+  const walk = (v, depth, mediaKey) => {
+    if (v == null || depth > 6) return;
+    if (typeof v === 'string') { if (mediaKey && isUrl(v)) found.push(v); return; }
+    if (Array.isArray(v)) { for (const x of v) walk(x, depth + 1, mediaKey); return; }
     if (typeof v === 'object') {
       for (const [k, x] of Object.entries(v)) {
-        if (/url|output|image|video|audio|file/i.test(k)) walk(x);
+        if (isMuapiInputKey(k)) continue;
+        walk(x, depth + 1, /url|output|image|video|audio|file/i.test(k));
       }
     }
   };
-  walk(data);
+  walk(data, 0, false);
   return [...new Set(found)].slice(0, 20);
 }
 
@@ -65,10 +116,16 @@ export const muapi = {
 
   apiKey(env) { return env.MUAPI_API_KEY || ''; },
 
+  /** MUAPI_BASE_URL overrides the hard-coded upstream (proxy / staging). */
+  baseUrl(env) { return envBase(env, 'MUAPI_BASE_URL', BASE); },
+
+  /** A stored catalog endpoint resolved against the configured base. */
+  endpointUrl(env, endpoint) { return joinEndpoint(this.baseUrl(env), endpoint); },
+
   async submit(env, model, body) {
     const key = this.apiKey(env);
     if (!key) return { ok: false, status: 500, error: 'MUAPI_API_KEY not configured' };
-    const url = String(model.endpoint || '').startsWith('http') ? model.endpoint : `https://api.muapi.ai${model.endpoint}`;
+    const url = this.endpointUrl(env, model && model.endpoint);
     const res = await fetch(url, {
       method: 'POST',
       headers: { 'x-api-key': key, 'Content-Type': 'application/json' },
@@ -87,14 +144,25 @@ export const muapi = {
   async poll(env, jobId) {
     const key = this.apiKey(env);
     if (!key) return { ok: false, status: 'failed', outputs: [], error: 'MUAPI_API_KEY not configured', raw: null };
-    const res = await fetch(`${BASE}/predictions/${encodeURIComponent(jobId)}/result`, { headers: { 'x-api-key': key } });
+    let res;
+    try {
+      res = await fetch(`${this.baseUrl(env)}/predictions/${encodeURIComponent(jobId)}/result`, { headers: { 'x-api-key': key } });
+    } catch (e) {
+      // The poll itself failed (DNS, TLS, timeout): still unresolved, so the
+      // client may retry — but it now sees a readable reason.
+      return { ok: false, status: 'processing', outputs: [], error: `Network error: ${String((e && e.message) || e)}`.slice(0, 300), raw: null, retryable: true };
+    }
     const raw = await res.json().catch(() => null);
     // MuAPI reports failures as non-2xx with the real status nested under detail.
     const d = (raw && raw.detail) || raw || {};
-    const status = normalizeStatus(d.status || raw?.status, { fail: MUAPI_FAIL, done: MUAPI_DONE });
+    const status = normalizeStatus(d.status || (raw && raw.status), { fail: MUAPI_FAIL, done: MUAPI_DONE });
+    // A non-OK upstream with no usable status is a dead job, not a running one.
+    if (!res.ok && (status === 'processing' || status === 'queued')) {
+      return upstreamFailure(raw, res.status, flattenMuapiError(d.error || (raw && raw.error) || d.message || (raw && raw.message) || raw, res.status));
+    }
     const outputs = status === 'completed' ? extractMuapiOutputs(raw) : [];
     const error = status === 'failed'
-      ? flattenMuapiError(d.error || raw?.error || d.message || raw?.message || 'Generation failed', res.status)
+      ? flattenMuapiError(d.error || (raw && raw.error) || d.message || (raw && raw.message) || 'Generation failed', res.status)
       : '';
     return { ok: res.ok, status, outputs, error, raw };
   },
@@ -102,7 +170,7 @@ export const muapi = {
   async cancel(env, jobId) {
     const key = this.apiKey(env);
     if (!key) return { ok: false, status: 'failed', raw: { error: 'MUAPI_API_KEY not configured' } };
-    const res = await fetch(`${BASE}/predictions/${encodeURIComponent(jobId)}/cancel`, {
+    const res = await fetch(`${this.baseUrl(env)}/predictions/${encodeURIComponent(jobId)}/cancel`, {
       method: 'POST', headers: { 'x-api-key': key },
     });
     return { ok: res.ok, status: res.ok ? 'canceled' : 'failed', raw: await res.json().catch(() => null) };
@@ -110,19 +178,38 @@ export const muapi = {
 
   /**
    * Catalog sync from the live model list + OpenAPI spec. The heavy lifting
-   * (OpenAPI $ref resolution, schema extraction) lives in lib/catalog/muapi.js
+   * (OpenAPI $ref resolution, schema extraction) lives in lib/catalog.js
    * because it is parsing, not transport.
    */
   async syncCatalog(env) {
     const key = this.apiKey(env);
     const headers = key ? { 'x-api-key': key } : {};
     const [catRes, specRes] = await Promise.all([
-      fetch(`${BASE}/models`, { headers }),
+      fetch(`${this.baseUrl(env)}/models`, { headers }),
       fetch(OPENAPI_URL),
     ]);
     if (!catRes.ok) return { ok: false, error: `Failed to fetch catalog (${catRes.status})` };
     if (!specRes.ok) return { ok: false, error: `Failed to fetch OpenAPI spec (${specRes.status})` };
     return { ok: true, models: await catRes.json(), spec: await specRes.json() };
+  },
+
+  /** The sync result -> catalog rows (kept out of the route layer). */
+  normalizeCatalog(res) { return normalizeMuapiCatalog(res.models, res.spec); },
+
+  /** Live price quote for a dynamic-pricing model. */
+  async estimate(env, model, body) {
+    if (!model || !model.estimate_endpoint) return null;
+    const key = this.apiKey(env);
+    if (!key) return null;
+    const url = this.endpointUrl(env, model.estimate_endpoint);
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { 'x-api-key': key, 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    const data = await res.json().catch(() => null);
+    if (!res.ok || !data) return null;
+    return { ok: true, data };
   },
 
   /** Upload a local file and return a hosted URL. */
@@ -131,11 +218,43 @@ export const muapi = {
     if (!key) throw new Error('MUAPI_API_KEY not configured');
     const fd = new FormData();
     fd.append('file', file);
-    const up = await fetch(`${BASE}/upload_file`, { method: 'POST', headers: { 'x-api-key': key }, body: fd });
+    const up = await fetch(`${this.baseUrl(env)}/upload_file`, { method: 'POST', headers: { 'x-api-key': key }, body: fd });
     const data = await up.json().catch(() => null);
     if (!up.ok) throw new Error('MuAPI upload failed: ' + JSON.stringify(data).slice(0, 300));
     const url = data && (data.url || data.output_url);
     if (!url) throw new Error('MuAPI upload gave no URL');
     return url;
+  },
+
+  /**
+   * `/api/storage/resolve`: hand the bytes to MuAPI so the provider fetches
+   * them itself. null means "this provider cannot ingest a file".
+   */
+  async resolveUpload(env, obj, key) {
+    if (!this.apiKey(env)) return null;
+    if (obj.size > MAX_UPLOAD_BYTES) {
+      const err = new Error('file too large (100MB cap)');
+      err.status = 413;
+      throw err;
+    }
+    const ct = obj.httpMetadata?.contentType || 'application/octet-stream';
+    const file = new File([await obj.arrayBuffer()], String(key || '').split('/').pop() || 'file', { type: ct });
+    const url = await this.upload(env, file);
+    return { url, via: 'muapi-upload' };
+  },
+
+  /** Account balance for the dashboard. */
+  async balance(env) {
+    const key = this.apiKey(env);
+    if (!key) return { provider: 'muapi', source: 'unconfigured', balance: null, hint: 'Set MUAPI_API_KEY' };
+    try {
+      const r = await fetch(`${this.baseUrl(env)}/account/balance`, { headers: { 'x-api-key': key } });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) return { provider: 'muapi', source: 'live', balance: null, error: j.message || `HTTP ${r.status}` };
+      const balance = typeof j.balance === 'number' ? j.balance : (j.data && j.data.balance) ?? null;
+      return { provider: 'muapi', source: 'live', balance, currency: 'credits/USD', asOf: new Date().toISOString() };
+    } catch (e) {
+      return { provider: 'muapi', source: 'live', balance: null, error: String((e && e.message) || e) };
+    }
   },
 };

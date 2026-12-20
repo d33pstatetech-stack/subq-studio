@@ -20,6 +20,8 @@ export interface Model {
   cost_currency: string
   dynamic_pricing: number
   endpoint: string
+  /** Only present on the detail route; the catalog list omits it. */
+  estimate_endpoint?: string | null
   playground_url?: string | null
   run_count: number
   is_official: number
@@ -53,7 +55,8 @@ export interface ModelDetail {
 }
 
 export interface Prediction {
-  status: 'queued' | 'processing' | 'completed' | 'failed' | 'canceled'
+  /** The Worker normalises provider vocabulary to this set. */
+  status: 'queued' | 'processing' | 'submitted' | 'completed' | 'failed' | 'canceled'
   outputs: string[]
   error: string
   provider: ProviderId
@@ -82,6 +85,8 @@ export interface Run {
   external_job_id: string
   status: string
   input_preview: string
+  /** Extracted server-side when the Worker has been updated; may be absent. */
+  prompt?: string | null
   loras_json: string
   output_urls_json: string
   r2_keys_json: string
@@ -193,9 +198,17 @@ export interface RunStats {
   rated: number
   avg_rating: number | null
   enhancements: number
+  loras?: number
+  archived?: number
   by_provider: { provider: string; c: number }[]
   by_model: { model: string; c: number }[]
   top_rated_models: { model: string; avg: number; c: number }[]
+  spend?: {
+    total_usd: number
+    runs_with_cost: number
+    by_provider: { provider: string; usd: number; c: number }[]
+    by_model: { model: string; provider: string; usd: number; c: number }[]
+  }
 }
 
 /* ── pipeline queue ── */
@@ -218,6 +231,12 @@ export interface QueueStage {
   modelName: string
   inputParam: string
   params: Record<string, unknown>
+  /** Sent as the stage's prompt; required by some upscalers. */
+  prompt?: string
+  /** The stage's schema marks `prompt` as required. */
+  promptRequired?: boolean
+  cost?: number
+  costCurrency?: string
 }
 
 export type QueueStatus = 'pending' | 'running' | 'done' | 'error' | 'canceled'
@@ -227,8 +246,14 @@ export interface QueueItem {
   sourceUrl: string
   stages: QueueStage[]
   status: QueueStatus
+  /** The stage being worked on; equals `completedStages` when idle. */
   stageIndex: number
+  /** How many stages have produced an output — the resume point. */
+  completedStages: number
+  /** Outputs per completed stage, so a resumed item never re-submits them. */
+  stageOutputs: string[][]
   stageStatus: 'submitting' | 'polling' | null
+  /** The in-flight job for `stageIndex`; a reload resumes polling it. */
   requestId: string | null
   outputs: string[]
   r2Keys: string[]

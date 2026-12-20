@@ -1,12 +1,13 @@
 import { useEffect, useMemo, useState } from 'react'
 import type { Prediction, ProviderId, SubmitResult } from '../lib/types'
+import { assetUrl } from '../lib/api'
 import { Badge, Button, EmptyState, IconButton, Progress, Spinner, Stars, useToast } from '../ui/primitives'
 import Icon from '../ui/Icon'
 import { cn } from '../ui/primitives'
 import { fmtDuration, mediaKind } from '../lib/format'
 
 export interface RunState {
-  phase: 'idle' | 'submitting' | 'polling' | 'done' | 'error'
+  phase: 'idle' | 'submitting' | 'polling' | 'done' | 'error' | 'canceled'
   submitted: SubmitResult | null
   prediction: Prediction | null
   startedAt: number | null
@@ -32,30 +33,46 @@ export function outputMedia(url: string, className = '') {
   return <a href={url} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1.5 text-info underline">Open file <Icon name="external" size={12} /></a>
 }
 
-export default function ResultsPane({ run, provider, onSave, onCancel, onUseAsInput, onUpscale, onRate, archived }: {
+export default function ResultsPane({ run, provider, onSave, onCancel, onResume, onUseAsInput, onUpscale, onRate, rating, archived }: {
   run: RunState
   provider: ProviderId
   onSave: () => Promise<void>
   onCancel: () => void
+  onResume?: () => void
   onUseAsInput: (url: string) => void
   onUpscale?: (url: string) => void
   onRate?: (rating: number | null) => void
-  archived: string[] | null
+  /** Current rating, owned by the page so it can update optimistically. */
+  rating?: number | null
+  /** R2 keys, index-aligned with the outputs; preferred over expiring provider URLs. */
+  archived: (string | null)[] | null
 }) {
   const { toast } = useToast()
   const [saving, setSaving] = useState(false)
   const [tab, setTab] = useState(0)
-  const elapsed = useElapsed(run.startedAt, run.phase === 'polling' || run.phase === 'submitting')
+  const busy = run.phase === 'polling' || run.phase === 'submitting'
+  const elapsed = useElapsed(run.startedAt, busy)
   const outputs = run.prediction?.outputs || []
-  const active = outputs[tab] || outputs[0]
+
+  // An archived copy never expires; the provider URL does.
+  const assets = useMemo(
+    () => outputs.map((u, i) => assetUrl({ r2Keys: archived, urls: outputs, index: i }) ?? { url: u, archived: false }),
+    [outputs, archived],
+  )
+  const archivedCount = assets.filter((asset) => asset.archived).length
+  const allArchived = outputs.length > 0 && archivedCount === outputs.length
+  const current = assets[tab] || assets[0]
+  const active = current?.url
 
   const pct = useMemo(() => {
     if (run.phase === 'done') return 100
-    if (run.phase === 'error') return 100
+    if (run.phase === 'error' || run.phase === 'canceled') return 100
     if (run.phase === 'submitting') return 8
     const s = run.prediction?.status
     return s === 'processing' ? 60 : s === 'queued' ? 25 : 40
   }, [run])
+
+  useEffect(() => { setTab(0) }, [run.submitted?.requestId])
 
   if (run.phase === 'idle') {
     return (
@@ -67,18 +84,28 @@ export default function ResultsPane({ run, provider, onSave, onCancel, onUseAsIn
     )
   }
 
+  const canceled = run.phase === 'canceled'
+  const tone = run.phase === 'done' ? 'pass' : run.phase === 'error' ? 'crit' : canceled ? 'neutral' : 'accent'
+  const title = run.phase === 'submitting' ? 'Submitting…'
+    : run.phase === 'polling' ? `Generating · ${run.prediction?.status || 'working'}`
+    : run.phase === 'done' ? 'Completed'
+    : canceled ? 'Canceled'
+    : 'Failed'
+
   return (
     <div className="flex min-h-0 flex-col gap-3">
       {/* status header */}
-      <div className="panel flex items-center gap-2.5 px-3 py-2.5">
+      <div className="panel flex items-center gap-2.5 px-3 py-2.5" aria-busy={busy || undefined}>
         <span className={cn('grid size-8 place-items-center rounded-lg border',
-          run.phase === 'done' ? 'border-pass/30 bg-pass/10 text-pass' :
-          run.phase === 'error' ? 'border-crit/30 bg-crit/10 text-crit' : 'border-accent/30 bg-accent/10 text-accent-soft')}>
-          {run.phase === 'polling' || run.phase === 'submitting' ? <Spinner size={15} /> : <Icon name={run.phase === 'done' ? 'check' : 'alert'} size={15} />}
+          tone === 'pass' ? 'border-pass/30 bg-pass/10 text-pass'
+            : tone === 'crit' ? 'border-crit/30 bg-crit/10 text-crit'
+            : tone === 'neutral' ? 'border-line bg-s2 text-t2'
+            : 'border-accent/30 bg-accent/10 text-accent-soft')}>
+          {busy ? <Spinner size={15} /> : <Icon name={run.phase === 'done' ? 'check' : canceled ? 'stop' : 'alert'} size={15} />}
         </span>
         <div className="min-w-0 flex-1">
           <p className="flex items-center gap-1.5 text-fine font-semibold text-t1">
-            {run.phase === 'submitting' ? 'Submitting…' : run.phase === 'polling' ? `Generating · ${run.prediction?.status || 'working'}` : run.phase === 'done' ? 'Completed' : 'Failed'}
+            {title}
             {provider ? <Badge tone={provider} className="uppercase">{provider}</Badge> : null}
           </p>
           <p className="truncate text-micro text-t3">
@@ -86,24 +113,30 @@ export default function ResultsPane({ run, provider, onSave, onCancel, onUseAsIn
             {elapsed ? ` · ${fmtDuration(elapsed)}` : ''}
           </p>
         </div>
-        {run.phase === 'polling' || run.phase === 'submitting' ? <Button size="sm" variant="ghost" onClick={onCancel}><Icon name="stop" size={12} /> Stop</Button> : null}
+        {run.phase === 'polling' ? <Button size="sm" variant="ghost" onClick={onCancel}><Icon name="stop" size={12} /> Stop</Button> : null}
+        {onResume ? <Button size="sm" variant="secondary" onClick={onResume}>Resume checking</Button> : null}
       </div>
 
-      {(run.phase === 'polling' || run.phase === 'submitting') ? <Progress value={pct} /> : null}
+      {busy ? <Progress value={pct} label="Generation progress" /> : null}
 
       {run.phase === 'error' && run.error ? (
-        <div className="rounded-xl border border-crit/30 bg-crit/10 px-3 py-2.5 text-micro text-crit">{run.error}</div>
+        <div role="alert" className="rounded-xl border border-crit/30 bg-crit/10 px-3 py-2.5 text-micro text-crit">{run.error}</div>
+      ) : null}
+      {canceled ? (
+        <div role="status" className="rounded-xl border border-line bg-s2 px-3 py-2.5 text-micro text-t2">
+          {run.error || 'The provider canceled this job. Check provider billing for any charges.'}
+        </div>
       ) : null}
 
       {/* outputs */}
       {outputs.length ? (
         <div className="panel flex flex-col gap-2.5 p-2.5">
-          {outputs.length > 1 ? (
-            <div className="flex flex-wrap gap-1">
-              {outputs.map((o, i) => (
-                <button key={o} onClick={() => setTab(i)}
+          {assets.length > 1 ? (
+            <div className="flex flex-wrap gap-1" role="group" aria-label="Outputs">
+              {assets.map((a, i) => (
+                <button key={`${a.url}-${i}`} onClick={() => setTab(i)} aria-pressed={i === tab}
                   className={cn('rounded-md border px-2 py-1 text-micro font-medium', i === tab ? 'border-accent/50 bg-accent/10 text-accent-soft' : 'border-line text-t3 hover:bg-s2')}>
-                  {mediaKind(o) === 'video' ? 'video' : mediaKind(o) === 'audio' ? 'audio' : 'image'} {i + 1}
+                  {mediaKind(a.url) === 'video' ? 'video' : mediaKind(a.url) === 'audio' ? 'audio' : 'image'} {i + 1}
                 </button>
               ))}
             </div>
@@ -112,9 +145,9 @@ export default function ResultsPane({ run, provider, onSave, onCancel, onUseAsIn
             {active ? outputMedia(active, 'max-h-[52dvh]') : null}
           </div>
           <div className="flex flex-wrap items-center gap-1.5">
-            <Button size="sm" variant="primary" loading={saving} disabled={!active}
+            <Button size="sm" variant="primary" loading={saving} disabled={!active || allArchived}
               onClick={async () => { setSaving(true); try { await onSave() } finally { setSaving(false) } }}>
-              <Icon name="cloud" size={13} /> {archived?.length ? 'Archived ✓' : 'Save to storage'}
+              <Icon name="cloud" size={13} /> {allArchived ? 'Archived ✓' : 'Save to storage'}
             </Button>
             <Button size="sm" variant="secondary" disabled={!active} onClick={() => active && onUseAsInput(active)}>
               <Icon name="refresh" size={13} /> Use as input
@@ -126,11 +159,19 @@ export default function ResultsPane({ run, provider, onSave, onCancel, onUseAsIn
             ) : null}
             <IconButton icon="external" label="Open in new tab" onClick={() => active && window.open(active, '_blank', 'noopener')} />
             <IconButton icon="copy" label="Copy URL" onClick={() => { if (active) { navigator.clipboard?.writeText(active); toast('URL copied') } }} />
-            {onRate ? <div className="ml-auto"><Stars value={null} onChange={onRate} /></div> : null}
+            {onRate ? (
+              <div className="ml-auto flex items-center gap-1.5">
+                <Stars value={rating ?? null} onChange={onRate} label="Rate this run" />
+              </div>
+            ) : null}
           </div>
-          {archived?.length ? (
-            <p className="flex items-center gap-1 text-micro text-pass"><Icon name="check" size={12} /> {archived.length} file{archived.length > 1 ? 's' : ''} archived to R2</p>
-          ) : null}
+          {archivedCount ? (
+            <p className="flex items-center gap-1 text-micro text-pass"><Icon name="check" size={12} /> {archivedCount} of {outputs.length} archived to R2</p>
+          ) : (
+            <p className="flex items-center gap-1 text-micro text-t3">
+              <Icon name="cloud" size={12} /> Automatic save is not confirmed yet. You can retry before the provider URL expires.
+            </p>
+          )}
         </div>
       ) : run.phase === 'done' ? (
         <div className="rounded-xl border border-warn/30 bg-warn/10 px-3 py-2.5 text-micro text-warn">

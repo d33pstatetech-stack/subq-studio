@@ -4,7 +4,7 @@ import { buildApiBody, normalizeLoraItems, withPrompt } from '../src/lib/params.
 import { enhancementRejectReason, accumulateDelta, createAccumulator, buildEnhancerSystemPrompt } from '../src/lib/enhancer.js';
 import { resolveGuideKey, isExcludedModel } from '../src/lib/prompt-guides.js';
 import { normName } from '../src/lib/lora.js';
-import { normalizeWavespeedCatalog, replicateInputSchema } from '../src/lib/catalog.js';
+import { normalizeMuapiCatalog, normalizeReplicateModel, normalizeWavespeedCatalog, replicateInputSchema } from '../src/lib/catalog.js';
 
 /* ── params ───────────────────────────────────────────────────────────── */
 
@@ -133,6 +133,34 @@ test('WaveSpeed catalog rows carry endpoint, group and normalized schema', () =>
   assert.deepEqual(r.schema.size.options, ['1024x1024', '768x768']);
   assert.equal(r.schema.prompt.required, true);
   assert.deepEqual(r.defaults, { steps: 28 });
+});
+
+test('WaveSpeed uses upstream task slugs and classifies by output modality', () => {
+  const types = ['text-to-image', 'image-to-video', 'image-to-3d', 'video-to-audio', 'image-to-text', 'upscale-video', 'digital-human', 'training'];
+  const rows = normalizeWavespeedCatalog({ data: types.map((type) => ({ type, model_id: `owner/${type}` })) });
+  assert.deepEqual(rows.map((r) => r.group_of), ['image', 'video', '3d', 'audio', 'text', 'video', 'video', 'other']);
+  assert.equal(rows[1].category, 'Image to Video');
+});
+
+test('MuAPI canonicalizes avatar and LoRA categories and respects the listed endpoint', () => {
+  const endpoint = '/api/v1/test/image-to-video';
+  const rows = normalizeMuapiCatalog({ models: [
+    { name: 'avatar', endpoint, group_of: 'avatar', category: 'Image to Video' },
+    { name: 'demo-text-to-image-lora', group_of: 'ai-tools', category: 'Lora Support' },
+    { name: 'unreleased', is_coming_soon: true },
+  ] }, { paths: { [endpoint]: { post: { tags: ['Other'] } } } });
+  assert.deepEqual(rows.map((r) => r.group_of), ['video', 'image']);
+  assert.equal(rows[0].endpoint, endpoint);
+  assert.equal(rows[1].category, 'Text to Image');
+});
+
+test('Replicate modality is stable when a LoRA model appears in different collections', () => {
+  const model = { owner: 'owner', name: 'wan-demo-image-to-video-lora' };
+  for (const collections of [['text-to-image', 'image-to-video'], ['image-to-video', 'text-to-image']]) {
+    const row = normalizeReplicateModel(model, collections);
+    assert.equal(row.group_of, 'video');
+    assert.equal(row.category, 'Image to Video');
+  }
 });
 
 test('Replicate input schema reads components.schemas.Input', () => {

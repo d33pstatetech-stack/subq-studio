@@ -1,5 +1,7 @@
 # subq-studio local dev vars (DO NOT COMMIT real values)
 # Copy to .dev.vars and fill in. Deploy with `wrangler secret put <NAME>`.
+# Everything here is local-only: wrangler dev reads .dev.vars in place of the
+# [vars] block and the Worker secrets.
 
 # ── Generation providers ──
 MUAPI_API_KEY=
@@ -17,5 +19,35 @@ CIVITAI_API_KEY=
 
 # ── Optional ──
 JEV_API_KEY=
-# R2_ACCESS_KEY_ID=
-# R2_SECRET_ACCESS_KEY=
+
+# ── R2 presigned GET URLs (/api/storage/resolve) ──
+R2_ACCOUNT_ID=
+R2_BUCKET=subq-studio-assets
+R2_ACCESS_KEY_ID=
+R2_SECRET_ACCESS_KEY=
+
+# ── Cloudflare Access (production gate; see README "Cloudflare Access") ──
+# Leave empty locally: requests to 127.0.0.1 / localhost bypass the gate.
+CF_ACCESS_TEAM_DOMAIN=
+CF_ACCESS_AUD=
+# AUTH_MODE=open   # unprotected LAN deployment; /api/health reports it and the SPA shows a banner
+
+# ── Cross-origin + archiving ──
+# ALLOWED_ORIGINS=https://studio.example.com
+# ARCHIVE_HOST_ALLOWLIST=replicate.delivery,api.muapi.ai,api.wavespeed.ai
+
+# ── HuggingFace weight proxy (/api/hf/file) ──
+HF_PROXY_BASE_URL=
+HF_PROXY_REPO_ALLOWLIST=
+
+# ── Prompt Atlas guide injection ("0" disables) ──
+GUIDE_INJECTION=1
+
+# ── Upstream bases (override to point at a proxy) ──
+MUAPI_BASE_URL=https://api.muapi.ai/api/v1
+REPLICATE_BASE_URL=https://api.replicate.com/v1
+WAVESPEED_BASE_URL=https://api.wavespeed.ai/api/v3
+
+# ── Replicate catalog sync budget ──
+REPLICATE_SYNC_MAX_MODELS=1000
+REPLICATE_SYNC_CONCURRENCY=6

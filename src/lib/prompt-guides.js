@@ -85,15 +85,22 @@ export function resolveGuideKey(modelId, family, modality) {
 
 /**
  * Look a guide up in D1 for a model. Returns {guideKey, block} or null.
- * Cached per isolate because the table is static between seeds.
+ * Cached per isolate with a TTL: the table is static between seeds, but an
+ * unbounded cache never noticed a re-seed (and grew with every model id seen).
  */
-const _guideCache = new Map();
+const GUIDE_TTL_MS = 5 * 60 * 1000;
+const GUIDE_CACHE_MAX = 500;
+const _guideCache = new Map(); // cacheKey -> { at, guide }
+
+export function clearPromptGuideCache() { _guideCache.clear(); }
+
 export async function getPromptGuide(env, model) {
   if (env.GUIDE_INJECTION === '0' || env.GUIDE_INJECTION === 'false') return null;
   if (!env.DB || !model) return null;
   const modality = model.group_of === 'video' || model.group_of === 'image' ? model.group_of : null;
   const cacheKey = `${model.id}::${model.family || ''}::${modality || ''}`;
-  if (_guideCache.has(cacheKey)) return _guideCache.get(cacheKey);
+  const hit = _guideCache.get(cacheKey);
+  if (hit && Date.now() - hit.at < GUIDE_TTL_MS) return hit.guide;
   let guide = null;
   try {
     const key = modality ? resolveGuideKey(model.id, model.family || '', modality) : null;
@@ -102,6 +109,12 @@ export async function getPromptGuide(env, model) {
       if (row && row.enhancer_md) guide = { guideKey: `${modality}/${key}`, block: row.enhancer_md };
     }
   } catch { guide = null; }
-  _guideCache.set(cacheKey, guide);
+  if (_guideCache.size >= GUIDE_CACHE_MAX) {
+    // Drop expired entries first, then the oldest insertion.
+    const now = Date.now();
+    for (const [k, v] of _guideCache) if (now - v.at >= GUIDE_TTL_MS) _guideCache.delete(k);
+    if (_guideCache.size >= GUIDE_CACHE_MAX) _guideCache.delete(_guideCache.keys().next().value);
+  }
+  _guideCache.set(cacheKey, { at: Date.now(), guide });
   return guide;
 }

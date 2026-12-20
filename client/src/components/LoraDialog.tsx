@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from 'react'
 import type { Lora, Model, ProviderId, ResolveResult } from '../lib/types'
 import { deleteCustomLora, fetchCustomLoras, fetchLibrary, fetchVerifications, renameCustomLora, resolveLoraUrl, saveCustomLora } from '../lib/api'
 import { insertFormat, normName, providerVerifiedPairs, setCentralVerified, tierFor } from '../lib/lora'
-import { Badge, Button, EmptyState, Field, IconButton, Input, Modal, ProviderBadge, Segmented, Spinner, Textarea, useToast } from '../ui/primitives'
+import { Badge, Button, EmptyState, Field, IconButton, Input, Modal, ProviderBadge, Segmented, Spinner, Textarea, useConfirm, useToast } from '../ui/primitives'
 import Icon from '../ui/Icon'
 import { cn } from '../ui/primitives'
 
@@ -19,6 +19,7 @@ export default function LoraDialog({ open, onClose, model, onInsert }: {
   onInsert: (value: string, entry: Lora) => void
 }) {
   const { toast } = useToast()
+  const confirm = useConfirm()
   const [library, setLibrary] = useState<Lora[]>([])
   const [loading, setLoading] = useState(false)
   const [q, setQ] = useState('')
@@ -26,6 +27,9 @@ export default function LoraDialog({ open, onClose, model, onInsert }: {
   const [nsfw, setNsfw] = useState(false)
   const [showAll, setShowAll] = useState(false)
   const [selected, setSelected] = useState<Lora | null>(null)
+  const [renameTarget, setRenameTarget] = useState<Lora | null>(null)
+  const [renameValue, setRenameValue] = useState('')
+  const [renaming, setRenaming] = useState(false)
 
   // add-from-URL
   const [url, setUrl] = useState('')
@@ -52,11 +56,19 @@ export default function LoraDialog({ open, onClose, model, onInsert }: {
       setLoading(false)
     }
   }
-  useEffect(() => { if (open) load() }, [open]) // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => {
+    if (!open) return
+    setSelected(null)
+    setRenameTarget(null)
+    setError(null)
+    load()
+  }, [open]) // eslint-disable-line react-hooks/exhaustive-deps
 
   const rows = useMemo(() => {
     const query = q.trim().toLowerCase()
     return library
+      // "Mine" is the user's own adapters; "Library" is the seeded central one.
+      .filter((l) => (tab === 'custom' ? !!l.custom : !l.custom))
       .filter((l) => (nsfw ? true : !l.nsfw))
       .map((l) => ({ l, tier: tierFor(model, l, app) }))
       .filter(({ l, tier }) => (showAll || tier !== 'no') && (!query || `${l.name} ${l.repo || ''} ${l.base_model || ''}`.toLowerCase().includes(query)))
@@ -64,7 +76,7 @@ export default function LoraDialog({ open, onClose, model, onInsert }: {
         const rank = (t: string | null) => (t === 'verified' ? 0 : t === 'likely' ? 1 : 2)
         return rank(a.tier) - rank(b.tier) || a.l.name.localeCompare(b.l.name)
       })
-  }, [library, q, nsfw, showAll, model, app])
+  }, [library, q, nsfw, showAll, model, app, tab])
 
   async function doResolve() {
     if (!url.trim()) return
@@ -102,32 +114,61 @@ export default function LoraDialog({ open, onClose, model, onInsert }: {
 
   async function removeCustom(l: Lora) {
     if (!l.customId) return
-    await deleteCustomLora(l.customId).catch((e) => toast('Delete failed', 'error', e.message))
-    await load()
+    const ok = await confirm({
+      title: 'Delete this adapter?',
+      description: `"${l.name}" is removed from your custom LoRAs. The central library is not affected.`,
+      confirmLabel: 'Delete',
+      destructive: true,
+    })
+    if (!ok) return
+    try {
+      await deleteCustomLora(l.customId)
+      toast('Adapter deleted', 'success', l.name)
+      if (selected?.customId === l.customId) setSelected(null)
+      await load()
+    } catch (e) {
+      toast('Delete failed', 'error', (e as Error).message)
+    }
   }
 
-  async function rename(l: Lora) {
+  function rename(l: Lora) {
     if (!l.customId) return
-    const name = window.prompt('New name', l.name)
-    if (!name || name === l.name) return
-    await renameCustomLora(l.customId, name).catch((e) => toast('Rename failed', 'error', e.message))
-    await load()
+    setRenameTarget(l)
+    setRenameValue(l.name)
+  }
+
+  async function saveRename() {
+    if (!renameTarget?.customId) return
+    const name = renameValue.trim()
+    if (!name) return
+    if (name === renameTarget.name) { setRenameTarget(null); return }
+    setRenaming(true)
+    try {
+      await renameCustomLora(renameTarget.customId, name)
+      toast('Adapter renamed', 'success', name)
+      setRenameTarget(null)
+      await load()
+    } catch (e) {
+      toast('Rename failed', 'error', (e as Error).message)
+    } finally {
+      setRenaming(false)
+    }
   }
 
   function insert(l: Lora) {
     const fmt = insertFormat(app, l)
     if (!fmt) { toast('Nothing to insert', 'error', 'This LoRA has no usable file URL.'); return }
     onInsert(fmt.value, l)
-    toast('LoRA inserted', 'success', fmt.note)
     onClose()
   }
 
   return (
+    <>
     <Modal open={open} onClose={onClose} title="LoRA library" wide
       footer={selected ? <>
         <span className="mr-auto min-w-0 truncate text-micro text-t3">{selected.name}</span>
         <Button variant="ghost" onClick={() => setSelected(null)}>Back</Button>
-        <Button variant="primary" onClick={() => insert(selected)}><Icon name="plus" size={14} /> Insert into prompt</Button>
+        <Button variant="primary" onClick={() => insert(selected)}><Icon name="plus" size={14} /> Add to model</Button>
       </> : undefined}>
       <div className="flex flex-col gap-3">
         <div className="flex flex-wrap items-center gap-2">
@@ -139,7 +180,7 @@ export default function LoraDialog({ open, onClose, model, onInsert }: {
           {tab !== 'add' ? (
             <div className="relative min-w-40 flex-1">
               <span className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-t3"><Icon name="search" size={14} /></span>
-              <Input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search adapters…" className="h-9 pl-8 text-micro" />
+              <Input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search adapters…" aria-label="Search adapters" type="search" className="h-9 pl-8 text-micro" />
             </div>
           ) : null}
         </div>
@@ -223,8 +264,19 @@ export default function LoraDialog({ open, onClose, model, onInsert }: {
             </div>
           </>
         )}
-        {error && tab !== 'add' ? <p className="text-micro text-crit">{error}</p> : null}
+        {error && tab !== 'add' ? <p role="alert" className="text-micro text-crit">{error}</p> : null}
       </div>
     </Modal>
+    <Modal open={!!renameTarget} onClose={() => setRenameTarget(null)} title="Rename adapter"
+      footer={<>
+        <Button variant="ghost" onClick={() => setRenameTarget(null)}>Cancel</Button>
+        <Button variant="primary" onClick={saveRename} loading={renaming} disabled={!renameValue.trim()}>Save</Button>
+      </>}>
+      <Field label="Name" required>
+        <Input value={renameValue} onChange={(e) => setRenameValue(e.target.value)} maxLength={200}
+          onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); void saveRename() } }} />
+      </Field>
+    </Modal>
+    </>
   )
 }

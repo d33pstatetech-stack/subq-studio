@@ -9,19 +9,28 @@
  *   POST   /api/history/rate           {id | provider+external_job_id, rating}
  *   POST   /api/history/link           {provider, external_job_id, enhancement_id}
  */
-import { json, readJson, intParam } from '../lib/http.js';
+import { json, readJson, intParam, safeDecode } from '../lib/http.js';
+import { statsResponse } from '../lib/stats.js';
 
+const PROMPT_EXPR = `CASE WHEN json_valid(input_json) THEN COALESCE(
+  json_extract(input_json, '$.prompt'),
+  json_extract(input_json, '$.input.prompt'),
+  ''
+) ELSE '' END`;
 const RUN_COLS = `id, source_app, provider, model, enhancement_id, external_job_id, status,
-  substr(input_json, 1, 4000) AS input_preview, loras_json, output_urls_json, r2_keys_json,
-  rating, notes, cost_hint, created_at, updated_at`;
+  substr(input_json, 1, 4000) AS input_preview, ${PROMPT_EXPR} AS prompt,
+  loras_json, output_urls_json, r2_keys_json,
+  rating, notes, cost_hint, cost_usd, created_at, updated_at`;
+/** Pre-0002 databases have no runs.cost_usd; fall back rather than 500. */
+const RUN_COLS_LEGACY = RUN_COLS.replace('cost_hint, cost_usd,', 'cost_hint,');
 
 export async function handleHistory(request, env, path, url) {
   // ─── GET /api/history/runs ───
   if (path === '/api/history/runs' && request.method === 'GET') {
-    const limit = intParam(url.searchParams.get('limit'), 50, 1, 200);
+    const limit = intParam(url.searchParams.get('limit'), 50, 1, 500);
     const offset = intParam(url.searchParams.get('offset'), 0, 0, 1e9);
     const conds = [], vals = [];
-    for (const [k, col] of [['provider', 'provider'], ['model', 'model'], ['source_app', 'source_app'], ['status', 'status']]) {
+    for (const [k, col] of [['provider', 'provider'], ['model', 'model'], ['source_app', 'source_app'], ['status', 'status'], ['external_job_id', 'external_job_id']]) {
       const v = url.searchParams.get(k);
       if (v) { conds.push(`${col} = ?`); vals.push(v); }
     }
@@ -31,13 +40,27 @@ export async function handleHistory(request, env, path, url) {
     const minRating = parseInt(url.searchParams.get('min_rating') || '', 10);
     if (minRating >= 1 && minRating <= 5) { conds.push('rating >= ?'); vals.push(minRating); }
     if (url.searchParams.get('with_outputs')) conds.push(`(output_urls_json NOT IN ('[]', '') OR r2_keys_json NOT IN ('[]', ''))`);
+    // Date range: values are D1 UTC timestamps ('YYYY-MM-DD HH:MM:SS'), prefix-compared.
+    const since = url.searchParams.get('since');
+    if (since) { conds.push('created_at >= ?'); vals.push(since); }
+    const until = url.searchParams.get('until');
+    if (until) { conds.push('created_at <= ?'); vals.push(until); }
     const order = url.searchParams.get('order') === 'top' ? 'ORDER BY rating IS NULL, rating DESC, created_at DESC' : 'ORDER BY created_at DESC';
     try {
-      const { results } = await env.DB.prepare(
-        `SELECT ${RUN_COLS} FROM runs${conds.length ? ' WHERE ' + conds.join(' AND ') : ''} ${order} LIMIT ? OFFSET ?`
-      ).bind(...vals, limit, offset).all();
-      const total = await env.DB.prepare(`SELECT COUNT(*) AS c FROM runs${conds.length ? ' WHERE ' + conds.join(' AND ') : ''}`).bind(...vals).first();
-      return json({ runs: results || [], total: total?.c || 0, limit, offset });
+      const where = conds.length ? ' WHERE ' + conds.join(' AND ') : '';
+      const query = async (cols) => {
+        const { results } = await env.DB.prepare(`SELECT ${cols} FROM runs${where} ${order} LIMIT ? OFFSET ?`).bind(...vals, limit, offset).all();
+        const total = await env.DB.prepare(`SELECT COUNT(*) AS c FROM runs${where}`).bind(...vals).first();
+        return { runs: results || [], total: total?.c || 0 };
+      };
+      let out;
+      try {
+        out = await query(RUN_COLS);
+      } catch (e) {
+        if (!/no such column/i.test(String(e.message))) throw e;
+        out = await query(RUN_COLS_LEGACY);
+      }
+      return json({ ...out, limit, offset });
     } catch (e) {
       if (/no such table/i.test(String(e.message))) return json({ runs: [], total: 0 });
       return json({ error: e.message }, 500);
@@ -48,7 +71,8 @@ export async function handleHistory(request, env, path, url) {
   {
     const m = path.match(/^\/api\/history\/runs\/([^/]+)$/);
     if (m && request.method === 'DELETE') {
-      const raw = decodeURIComponent(m[1]);
+      const raw = safeDecode(m[1]);
+      if (raw === null) return json({ error: 'malformed id' }, 400);
       if (!/^\d+$/.test(raw)) return json({ error: 'id must be a positive integer' }, 400);
       const id = Number(raw);
       if (!Number.isSafeInteger(id) || id < 1) return json({ error: 'id must be a positive integer' }, 400);
@@ -57,7 +81,7 @@ export async function handleHistory(request, env, path, url) {
       catch (e) { return json({ error: 'DB error: ' + String(e.message || e).slice(0, 200) }, 500); }
       if (!row) return json({ error: 'Run not found' }, 404);
       let keys = [];
-      try { const parsed = JSON.parse(row.r2_keys_json || '[]'); if (Array.isArray(parsed)) keys = parsed.map(String).filter(Boolean); } catch { keys = []; }
+      try { const parsed = JSON.parse(row.r2_keys_json || '[]'); if (Array.isArray(parsed)) keys = parsed.filter((key) => typeof key === 'string' && key); } catch { keys = []; }
       try { await env.DB.prepare('DELETE FROM runs WHERE id = ?').bind(id).run(); }
       catch (e) { return json({ error: 'DB error: ' + String(e.message || e).slice(0, 200) }, 500); }
       // R2 removal is best-effort: failing it must not lose the delete itself.
@@ -93,26 +117,9 @@ export async function handleHistory(request, env, path, url) {
     }
   }
 
-  // ─── GET /api/history/stats ───
+  // ─── GET /api/history/stats ─── the shared studio aggregates
   if (path === '/api/history/stats' && request.method === 'GET') {
-    try {
-      const total = await env.DB.prepare('SELECT COUNT(*) AS c FROM runs').first();
-      const withR2 = await env.DB.prepare("SELECT COUNT(*) AS c FROM runs WHERE r2_keys_json != '[]'").first();
-      const rated = await env.DB.prepare('SELECT COUNT(*) AS c, AVG(rating) AS avg FROM runs WHERE rating IS NOT NULL').first();
-      const enh = await env.DB.prepare('SELECT COUNT(*) AS c FROM enhancements').first();
-      const byProv = await env.DB.prepare('SELECT provider, COUNT(*) AS c FROM runs GROUP BY provider ORDER BY c DESC').all();
-      const byModel = await env.DB.prepare('SELECT model, COUNT(*) AS c FROM runs GROUP BY model ORDER BY c DESC LIMIT 15').all();
-      const topRated = await env.DB.prepare('SELECT model, AVG(rating) AS avg, COUNT(*) AS c FROM runs WHERE rating IS NOT NULL GROUP BY model HAVING c >= 2 ORDER BY avg DESC LIMIT 10').all();
-      return json({
-        runs: total?.c || 0, with_r2: withR2?.c || 0,
-        rated: rated?.c || 0, avg_rating: rated?.avg != null ? Math.round(rated.avg * 100) / 100 : null,
-        enhancements: enh?.c || 0,
-        by_provider: byProv.results || [], by_model: byModel.results || [], top_rated_models: topRated.results || [],
-      });
-    } catch (e) {
-      if (/no such table/i.test(String(e.message))) return json({ runs: 0, enhancements: 0 });
-      return json({ error: e.message }, 500);
-    }
+    return statsResponse(env);
   }
 
   // ─── GET /api/history/model-stats ───

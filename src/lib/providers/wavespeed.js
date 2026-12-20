@@ -107,7 +107,7 @@ export const wavespeed = {
       res = await fetch(`${this.baseUrl(env)}/models`, {
         headers: { Authorization: `Bearer ${key}` },
         signal: AbortSignal.timeout(20_000),
-        redirect: 'error',
+        redirect: 'manual',
       });
     } catch {
       return { ok: false, error: 'Failed to fetch WaveSpeed catalog' };

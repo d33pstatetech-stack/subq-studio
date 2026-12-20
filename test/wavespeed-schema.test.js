@@ -11,7 +11,7 @@ test('WaveSpeed reads controls from the bulk model-run schema in one GET and rep
     assert.equal(init.method ?? 'GET', 'GET');
     assert.equal(init.headers.Authorization, 'Bearer test-only');
     assert.ok(init.signal instanceof AbortSignal);
-    assert.equal(init.redirect, 'error');
+    assert.equal(init.redirect, 'manual');
     return Response.json({ code: 200, data: [
       { model_id: id, type: 'text-to-image', api_schema: { api_schemas: [
         { type: 'model_result', method: 'GET', api_path: '/api/v3/predictions/{request_id}/result', request_schema: {
@@ -48,14 +48,16 @@ test('WaveSpeed reads controls from the bulk model-run schema in one GET and rep
 test('WaveSpeed rejects failed HTTP responses, provider error envelopes and malformed bulk bodies', async (t) => {
   const upstream = [
     new Response('Unauthorized', { status: 401 }),
+    new Response(null, { status: 302, headers: { Location: 'https://example.net/models' } }),
     Response.json({ code: 500, data: [] }),
     Response.json({ code: 200, data: {} }),
     new Response('not JSON'),
   ];
   const fetchMock = t.mock.method(globalThis, 'fetch', async () => upstream.shift());
   assert.deepEqual(await wavespeed.syncCatalog(env), { ok: false, error: 'Failed to fetch catalog (401)' });
+  assert.deepEqual(await wavespeed.syncCatalog(env), { ok: false, error: 'Failed to fetch catalog (302)' });
   for (let i = 0; i < 3; i++) {
     assert.deepEqual(await wavespeed.syncCatalog(env), { ok: false, error: 'Invalid WaveSpeed catalog response' });
   }
-  assert.equal(fetchMock.mock.callCount(), 4);
+  assert.equal(fetchMock.mock.callCount(), 5);
 });

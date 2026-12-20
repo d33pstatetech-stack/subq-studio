@@ -246,7 +246,7 @@ export const muapi = {
     const key = this.apiKey(env);
     const headers = key ? { 'x-api-key': key } : {};
     const [catRes, specRes] = await Promise.all([
-      fetch(`${base}/models`, { headers, redirect: 'error' }),
+      fetch(`${base}/models`, { headers, redirect: 'manual' }),
       fetch(OPENAPI_URL),
     ]);
     if (!catRes.ok) return { ok: false, error: `Failed to fetch catalog (${catRes.status})` };
@@ -262,7 +262,7 @@ export const muapi = {
       try {
         const model = byName.get(row.id);
         const res = await fetch(`${base}/models/${encodeURIComponent(model.name)}`, {
-          headers, redirect: 'error', signal: AbortSignal.timeout(DETAIL_TIMEOUT_MS),
+          headers, redirect: 'manual', signal: AbortSignal.timeout(DETAIL_TIMEOUT_MS),
         });
         if (res.status === 404) return row;
         if (!res.ok) return null;

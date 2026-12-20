@@ -160,7 +160,7 @@ export const replicate = {
     const getJson = async (url) => {
       if (requests >= SYNC_REQUEST_BUDGET) throw new Error('Replicate request budget exhausted');
       requests++;
-      const r = await fetch(url, { headers, redirect: 'error' });
+      const r = await fetch(url, { headers, redirect: 'manual' });
       if (!r.ok) {
         await r.body?.cancel().catch(() => {});
         const error = new Error(`Replicate HTTP ${r.status}`);

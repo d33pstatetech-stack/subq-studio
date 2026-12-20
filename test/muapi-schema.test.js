@@ -22,7 +22,7 @@ function stubCatalog(t, models, paths, getDetail) {
       return Response.json({ paths });
     }
     assert.equal(init.headers['x-api-key'], 'fixture-key');
-    assert.equal(init.redirect, 'error');
+    assert.equal(init.redirect, 'manual');
     if (url === `${base}/models`) return Response.json({ models });
     assert.ok(url.startsWith(`${base}/models/`));
     const name = url.slice(`${base}/models/`.length);

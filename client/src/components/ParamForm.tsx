@@ -1,13 +1,20 @@
 import { useEffect, useId, useRef, useState } from 'react'
-import type { ParamSchema, ParamSpec, ProviderId } from '../lib/types'
+import type { ParamOption, ParamSchema, ParamSpec, ProviderId } from '../lib/types'
 import { isR2Ref, r2Ref, r2RefKey, storageFileUrl, storageList, storageUpload } from '../lib/api'
-import { getParamType, isLoraParam, sliderBounds } from '../lib/params'
+import { getParamType, isLoraParam, mediaParamKind, optionIndex, sliderBounds } from '../lib/params'
 import { Badge, Button, Field, IconButton, Input, Modal, Select, Spinner, Textarea, Toggle } from '../ui/primitives'
 import Icon from '../ui/Icon'
 import { cn } from '../ui/primitives'
 import { isDataUri, mediaKind, shortAssetName } from '../lib/format'
 
 const LORA_FIELD = isLoraParam
+
+const optionLabel = (value: ParamOption) => value === null ? 'Null' : value === '' ? 'Empty string' : String(value)
+
+function optionTokens(options: ParamOption[]) {
+  const values = options.map(String)
+  return values.includes('') || new Set(values).size !== options.length ? options.map((_, i) => String(i)) : values
+}
 
 /** What an entry in a media field can be. */
 type Ref = { kind: 'url'; url: string } | { kind: 'r2'; key: string } | { kind: 'data'; raw: string; size: number }
@@ -31,12 +38,13 @@ function refValue(r: Ref): string {
  * truth and the provider URL is resolved when the run is submitted, so a
  * presigned link can never expire between picking a file and generating.
  */
-function MediaInput({ value, onChange, provider, multiple, label }: {
+function MediaInput({ value, onChange, multiple, label, maxItems, accept }: {
   value: unknown
   onChange: (v: unknown) => void
-  provider: ProviderId
   multiple?: boolean
   label: string
+  maxItems?: number
+  accept?: string
 }) {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -47,7 +55,11 @@ function MediaInput({ value, onChange, provider, multiple, label }: {
     .map(toRef)
     .filter((r): r is Ref => !!r)
 
-  const commit = (next: Ref[]) => onChange(multiple ? next.map(refValue).filter(Boolean) : (refValue(next[0] ?? { kind: 'url', url: '' }) || ''))
+  const atLimit = multiple && maxItems != null && refs.length >= maxItems
+  const commit = (next: Ref[]) => {
+    const values = next.map(refValue).filter(Boolean)
+    onChange(multiple ? (values.length ? values : undefined) : values[0] ?? '')
+  }
 
   async function upload(files: FileList | null) {
     const f = files?.[0]
@@ -73,7 +85,7 @@ function MediaInput({ value, onChange, provider, multiple, label }: {
 
   const addDraft = () => {
     const v = draft.trim()
-    if (!v) return
+    if (!v || atLimit) return
     commit(multiple ? [...refs, { kind: 'url', url: v }] : [{ kind: 'url', url: v }])
     setDraft('')
   }
@@ -81,7 +93,7 @@ function MediaInput({ value, onChange, provider, multiple, label }: {
   return (
     <div className="flex flex-col gap-1.5">
       {refs.map((r, i) => (
-        <div key={`${i}-${r.kind}-${r.kind === 'r2' ? r.key : r.kind === 'url' ? r.url : 'data'}`} className="flex items-center gap-2">
+        <div key={`${i}-${r.kind}`} className="flex items-center gap-2">
           {r.kind === 'data' ? (
             <span className="grid size-10 shrink-0 place-items-center rounded-lg border border-line bg-s2 text-t3"><Icon name="file" size={15} /></span>
           ) : (
@@ -105,12 +117,12 @@ function MediaInput({ value, onChange, provider, multiple, label }: {
         </div>
       ))}
       <div className="flex flex-wrap items-center gap-1.5">
-        <input ref={fileRef} type="file" accept="image/*,video/*,audio/*" className="hidden" onChange={(e) => upload(e.target.files)} />
-        <Button size="sm" variant="subtle" onClick={() => fileRef.current?.click()} disabled={busy} loading={busy}>
+        <input ref={fileRef} type="file" accept={accept} className="hidden" onChange={(e) => upload(e.target.files)} />
+        <Button size="sm" variant="subtle" onClick={() => fileRef.current?.click()} disabled={busy || atLimit} loading={busy}>
           <Icon name="upload" size={13} /> Upload
         </Button>
-        <Button size="sm" variant="ghost" onClick={() => setPickerOpen(true)}><Icon name="cloud" size={13} /> Storage</Button>
-        {(multiple || !refs.length) ? (
+        <Button size="sm" variant="ghost" onClick={() => setPickerOpen(true)} disabled={busy || atLimit}><Icon name="cloud" size={13} /> Storage</Button>
+        {!atLimit && (multiple || !refs.length) ? (
           <div className="flex min-w-40 flex-1 items-center gap-1">
             <Input value={draft} onChange={(e) => setDraft(e.target.value)} placeholder="or paste a URL…" aria-label={`Paste a ${label} URL`}
               className="h-8 flex-1 text-micro"
@@ -119,6 +131,7 @@ function MediaInput({ value, onChange, provider, multiple, label }: {
           </div>
         ) : null}
       </div>
+      {atLimit ? <p className="text-micro text-t3">Limit of {maxItems} reached.</p> : null}
       {error ? <p role="alert" className="text-micro text-crit">{error}</p> : null}
       <StoragePicker open={pickerOpen} onClose={() => setPickerOpen(false)} label={label}
         onPick={(key) => { commit(multiple ? [...refs, { kind: 'r2', key }] : [{ kind: 'r2', key }]); setPickerOpen(false) }} />
@@ -200,7 +213,7 @@ function StoragePicker({ open, onClose, onPick, label }: { open: boolean; onClos
 
 /* ─────────── the form ─────────── */
 
-export default function ParamForm({ schema, params, onChange, provider, showPrompt, errors }: {
+export default function ParamForm({ schema, params, onChange, showPrompt, errors }: {
   schema: ParamSchema
   params: Record<string, unknown>
   onChange: (name: string, value: unknown) => void
@@ -223,84 +236,144 @@ export default function ParamForm({ schema, params, onChange, provider, showProm
   }
 
   // Primary = required or prompt/lora-ish; everything else folds under Advanced.
-  const primary = entries.filter(([n, s]) => s.required || n === 'prompt' || LORA_FIELD(n, s) || n === 'aspect_ratio' || n === 'resolution' || n === 'duration')
-  const advanced = entries.filter(([n, s]) => !primary.some(([p]) => p === n))
+  const primary = entries.filter(([n, s]) => s.required || n === 'prompt' || LORA_FIELD(n, s) ||
+    /^(aspect_ratio|resolution|duration)$/.test(n) || (s.options?.length && /(?:^|_)(model|version|variant)$/.test(n)))
+  const advanced = entries.filter(([n]) => !primary.some(([p]) => p === n))
+  const advancedErrors = advanced.filter(([name]) => errors?.[name]).length
 
   const render = ([name, spec]: [string, ParamSpec]) => {
-    const v = params[name] ?? spec.default ?? ''
+    const value = Object.hasOwn(params, name) ? params[name] : spec.default
+    const v = value ?? ''
     const type = getParamType(name, spec)
     const label = spec.title || name.replace(/_/g, ' ')
     const error = errors?.[name]
 
-    if (name === 'prompt') {
-      if (!showPrompt) return null // the composer owns the prompt
+    if (name === 'prompt' && !showPrompt) return null // the composer owns the prompt
+
+    if (name === 'prompt' && type === 'string') {
       return (
         <Field key={name} label={label} required={spec.required} error={error} description={spec.description}>
-          <Textarea rows={3} value={String(v)} onChange={(e) => onChange(name, e.target.value)} placeholder="What should this stage do?" />
+          <Textarea rows={3} minLength={spec.minLength} maxLength={spec.maxLength} value={String(v)}
+            onChange={(e) => onChange(name, e.target.value)} placeholder="What should this stage do?" />
         </Field>
       )
     }
 
-    if (LORA_FIELD(name, spec)) {
+    if (type !== 'select' && type !== 'select_array' && LORA_FIELD(name, spec)) {
       return (
         <Field key={name} label={label} group required={spec.required} error={error}
-          description="Adapter weights: a repo (owner/name), a file URL, or a JSON list of {path, scale} entries.">
-          <LoraField value={v} onChange={(x) => onChange(name, x)} provider={provider} label={label} />
+          description={spec.description || (spec.type === 'array' ? 'Choose weights with the LoRA picker or edit the JSON list.' : 'Use a repo (owner/name) or a file URL.')}>
+          <LoraField value={v} onChange={(x) => onChange(name, x)} label={label} structured={spec.type === 'array' || spec.type === 'object'} />
         </Field>
       )
     }
 
     switch (type) {
-      case 'select':
+      case 'select': {
+        const options = spec.options ?? []
+        const index = optionIndex(options, value)
+        const tokens = optionTokens(options)
         return (
           <Field key={name} label={label} required={spec.required} error={error} description={spec.description}>
-            <Select value={String(v)} onChange={(e) => onChange(name, e.target.value)}>
-              {!spec.required ? <option value="">(default)</option> : null}
-              {(spec.options || []).map((o) => <option key={String(o)} value={String(o)}>{String(o)}</option>)}
+            <Select value={tokens[index] ?? ''} onChange={(e) => onChange(name, options[tokens.indexOf(e.target.value)])}>
+              {!spec.required || index < 0 ? <option value="" disabled={spec.required}>{spec.required ? 'Choose an option' : 'Use model default'}</option> : null}
+              {options.map((o, i) => <option key={tokens[i]} value={tokens[i]}>{optionLabel(o)}</option>)}
             </Select>
           </Field>
         )
-      case 'boolean':
-        return <BooleanField key={name} name={name} label={label} spec={spec} value={v} onChange={(x) => onChange(name, x)} error={error} />
-      case 'range': {
-        const bounds = sliderBounds(name, spec)
-        if (!bounds) return (
-          <Field key={name} label={label} required={spec.required} error={error} description={spec.description}>
-            <Input type="number" min={spec.min} max={spec.max} value={String(v)} onChange={(e) => onChange(name, e.target.value)} />
-          </Field>
-        )
-        const num = Number(v === '' ? bounds.min : v)
+      }
+      case 'select_array': {
+        const options = spec.items?.options ?? []
+        const tokens = optionTokens(options)
+        const list: unknown[] = Array.isArray(v) ? v : []
+        const available = options.map((_, i) => i).filter((i) => !spec.uniqueItems || !list.some((item) => optionIndex(options, item) === i))
+        const atLimit = spec.maxItems != null && list.length >= spec.maxItems
         return (
-          <Field key={name} label={label} hint={String(num)} error={error} description={spec.description}>
-            <input type="range" min={bounds.min} max={bounds.max} step={bounds.step} value={Number.isFinite(num) ? num : bounds.min}
-              onChange={(e) => onChange(name, Number(e.target.value))} className="h-2 w-full accent-accent" />
+          <Field key={name} label={label} group required={spec.required} error={error} description={spec.description}>
+            {list.length ? <ul className="flex flex-col gap-1">
+              {list.map((item, i) => {
+                const index = optionIndex(options, item)
+                return (
+                  <li key={i} className="flex min-w-0 items-center justify-between gap-2 text-micro text-t2">
+                    <span className="wrap-anywhere">{index < 0 ? String(item) : optionLabel(options[index])}</span>
+                    <IconButton icon="x" label={`Remove ${label} entry ${i + 1}`}
+                      onClick={() => onChange(name, list.length === 1 ? undefined : list.filter((_, j) => j !== i))} />
+                  </li>
+                )
+              })}
+            </ul> : null}
+            <Select aria-label={`Add to ${label}`} value="" disabled={atLimit || !available.length}
+              onChange={(e) => { const i = tokens.indexOf(e.target.value); if (i >= 0) onChange(name, [...list, options[i]]) }}>
+              <option value="" disabled>{atLimit ? `Limit of ${spec.maxItems} reached` : !available.length ? 'All options added' : 'Add an option'}</option>
+              {available.map((i) => <option key={tokens[i]} value={tokens[i]}>{optionLabel(options[i])}</option>)}
+            </Select>
           </Field>
         )
       }
-      case 'number':
+      case 'boolean':
+        if (typeof spec.default === 'boolean' || /^(true|false|0|1)$/.test(String(spec.default))) {
+          return <BooleanField key={name} label={label} spec={spec} value={v} onChange={(x) => onChange(name, x)} error={error} />
+        }
         return (
           <Field key={name} label={label} required={spec.required} error={error} description={spec.description}>
-            <Input type="number" min={spec.min} max={spec.max} value={String(v)} onChange={(e) => onChange(name, e.target.value)} />
+            <Select value={v === 1 || v === '1' ? 'true' : v === 0 || v === '0' ? 'false' : String(v)}
+              onChange={(e) => onChange(name, e.target.value === '' ? undefined : e.target.value === 'true')}>
+              <option value="" disabled={spec.required}>{spec.required ? 'Choose on or off' : 'Use model default'}</option>
+              <option value="true">On</option>
+              <option value="false">Off</option>
+            </Select>
           </Field>
         )
+      case 'range':
+      case 'number': {
+        const bounds = type === 'range' ? sliderBounds(spec) : null
+        const integer = spec.type === 'integer' || spec.integer
+        const unit = spec.multipleOf ?? spec.step
+        if (bounds && typeof value === 'number' && !error) {
+          return (
+            <Field key={name} label={label} required={spec.required} hint={String(value)} error={error} description={spec.description}>
+              <input type="range" min={bounds.min} max={bounds.max} step={bounds.step} value={value}
+                onChange={(e) => onChange(name, e.target.valueAsNumber)} className="h-2 w-full accent-accent" />
+            </Field>
+          )
+        }
+        const lower = typeof spec.exclusiveMinimum === 'number' ? `Above ${spec.exclusiveMinimum}`
+          : spec.min == null ? null : `${spec.exclusiveMinimum ? 'Above' : 'Min'} ${spec.min}`
+        const upper = typeof spec.exclusiveMaximum === 'number' ? `Below ${spec.exclusiveMaximum}`
+          : spec.max == null ? null : `${spec.exclusiveMaximum ? 'Below' : 'Max'} ${spec.max}`
+        const hint = [lower, upper].filter(Boolean).join(' · ')
+        return (
+          <Field key={name} label={label} required={spec.required} hint={hint} error={error} description={spec.description}>
+            <Input type="number" min={spec.min} max={spec.max} step={unit ?? (integer ? 1 : 'any')}
+              value={String(v)} onChange={(e) => onChange(name, e.target.value)} />
+          </Field>
+        )
+      }
       case 'image':
+      case 'image_array': {
+        const kind = mediaParamKind(name)
         return (
           <Field key={name} label={label} group required={spec.required} error={error} description={spec.description}>
-            <MediaInput value={v} onChange={(x) => onChange(name, x)} provider={provider} label={label} />
+            <MediaInput value={v} onChange={(x) => onChange(name, x)} accept={kind === 'file' ? undefined : `${kind}/*`}
+              multiple={type === 'image_array'} maxItems={spec.maxItems} label={label} />
           </Field>
         )
-      case 'image_array':
+      }
+      case 'json':
         return (
-          <Field key={name} label={label} group required={spec.required} error={error} description={spec.description}>
-            <MediaInput value={v} onChange={(x) => onChange(name, x)} provider={provider} multiple label={label} />
+          <Field key={name} label={label} hint={spec.type === 'array' ? 'JSON list' : 'JSON object'}
+            required={spec.required} error={error} description={spec.description}>
+            <Textarea rows={3} className="font-mono text-micro" value={typeof v === 'string' ? v : JSON.stringify(v, null, 2)}
+              onChange={(e) => onChange(name, e.target.value)} />
           </Field>
         )
       default:
         return (
           <Field key={name} label={label} required={spec.required} error={error} description={spec.description}>
-            {String(spec.description || '').length > 90
-              ? <Textarea rows={3} value={String(v)} onChange={(e) => onChange(name, e.target.value)} />
-              : <Input value={String(v)} onChange={(e) => onChange(name, e.target.value)} placeholder={spec.format === 'uri' ? 'https://…' : ''} />}
+            {String(spec.description || '').length > 90 && !spec.pattern && !spec.format
+              ? <Textarea rows={3} minLength={spec.minLength} maxLength={spec.maxLength} value={String(v)} onChange={(e) => onChange(name, e.target.value)} />
+              : <Input type={spec.format === 'uri' || spec.format === 'url' ? 'url' : 'text'} minLength={spec.minLength} maxLength={spec.maxLength}
+                  pattern={spec.pattern} value={String(v)} onChange={(e) => onChange(name, e.target.value)} placeholder={spec.format === 'uri' ? 'https://…' : ''} />}
           </Field>
         )
     }
@@ -315,6 +388,7 @@ export default function ParamForm({ schema, params, onChange, provider, showProm
             className="flex w-full items-center gap-2 px-3 py-2 text-left text-micro font-semibold text-t3 hover:text-t2">
             <Icon name={advancedOpen ? 'chevronDown' : 'chevronRight'} size={13} />
             Advanced · {advanced.length} parameter{advanced.length > 1 ? 's' : ''}
+            {advancedErrors ? <span className="ml-auto text-warn">{advancedErrors} to fix</span> : null}
           </button>
           {advancedOpen ? <div id={advancedId} className="flex flex-col gap-3 border-t border-line p-3">{advanced.map(render)}</div> : null}
         </div>
@@ -323,25 +397,25 @@ export default function ParamForm({ schema, params, onChange, provider, showProm
   )
 }
 
-function BooleanField({ name, label, spec, value, onChange, error }: {
-  name: string; label: string; spec: ParamSpec; value: unknown; onChange: (v: boolean) => void; error?: string
+function BooleanField({ label, spec, value, onChange, error }: {
+  label: string; spec: ParamSpec; value: unknown; onChange: (v: boolean) => void; error?: string
 }) {
   const id = useId()
   return (
     <div className={cn('flex items-center justify-between gap-3 rounded-xl border bg-s1 px-3 py-2.5', error ? 'border-crit/40' : 'border-line')}>
       <div className="min-w-0">
         <p id={`${id}-label`} className="text-fine font-semibold text-t2 capitalize">{label}</p>
-        {spec.description ? <p id={`${id}-desc`} className="mt-0.5 line-clamp-2 text-micro text-t3">{spec.description}</p> : null}
-        {error ? <p role="alert" className="mt-0.5 text-micro text-crit">{error}</p> : null}
+        {spec.description ? <p id={`${id}-desc`} className="mt-0.5 wrap-anywhere text-micro text-t3">{spec.description}</p> : null}
+        {error ? <p id={`${id}-error`} role="alert" className="mt-0.5 text-micro text-crit">{error}</p> : null}
       </div>
-      <Toggle checked={value === true || value === 'true' || value === 1} onChange={onChange} label={label}
-        describedBy={spec.description ? `${id}-desc` : undefined} />
+      <Toggle checked={value === true || value === 'true' || value === 1 || value === '1'} onChange={onChange} label={label}
+        describedBy={[spec.description && `${id}-desc`, error && `${id}-error`].filter(Boolean).join(' ') || undefined} />
     </div>
   )
 }
 
 /** LoRA-weight fields: a list of {path, scale} entries, or one plain reference. */
-function LoraField({ value, onChange, provider, label }: { value: unknown; onChange: (v: unknown) => void; provider: ProviderId; label: string }) {
+function LoraField({ value, onChange, label, structured }: { value: unknown; onChange: (v: unknown) => void; label: string; structured: boolean }) {
   const serialize = (v: unknown) => (typeof v === 'string' ? v : JSON.stringify(v ?? '', null, 2))
   const [text, setText] = useState(() => serialize(value))
   const last = useRef(value)
@@ -353,7 +427,7 @@ function LoraField({ value, onChange, provider, label }: { value: unknown; onCha
     setText(serialize(value))
   }, [value])
 
-  const jsonMode = Array.isArray(value) || (typeof value === 'object' && value !== null) || (typeof value === 'string' && /^[[{]/.test(value.trim()))
+  const jsonMode = structured || Array.isArray(value) || (typeof value === 'object' && value !== null) || (typeof value === 'string' && /^[[{]/.test(value.trim()))
 
   if (jsonMode) {
     // lora_list objects are edited as JSON text; normalization happens server-side.
@@ -373,7 +447,7 @@ function LoraField({ value, onChange, provider, label }: { value: unknown; onCha
     <div className="flex flex-col gap-1.5">
       <Input value={String(value ?? '')} onChange={(e) => { last.current = e.target.value; onChange(e.target.value) }} aria-label={`${label} reference`}
         placeholder="https://huggingface.co/…/resolve/main/….safetensors or owner/repo" className="font-mono text-micro" />
-      <MediaInput value={value} onChange={onChange} provider={provider} label={label} />
+      <MediaInput value={value} onChange={onChange} label={label} accept=".safetensors,.pt,.bin,.tar,.zip" />
     </div>
   )
 }

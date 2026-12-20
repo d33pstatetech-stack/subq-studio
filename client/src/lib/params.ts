@@ -2,10 +2,10 @@
  * Parameter classification shared by the form widgets, the pipeline queue and
  * the LoRA picker. One rule per concept, imported everywhere it is needed.
  */
-import type { ParamSchema, ParamSpec } from './types'
-import { mediaKind } from './format'
+import type { ParamOption, ParamSchema, ParamSpec } from './types'
+import { mediaKind, stableStringify } from './format'
 
-export type ParamType = 'image' | 'image_array' | 'select' | 'range' | 'number' | 'boolean' | 'string'
+export type ParamType = 'image' | 'image_array' | 'select' | 'select_array' | 'range' | 'number' | 'boolean' | 'json' | 'string'
 
 /** The one media classifier lives in format.ts; this is its historical name. */
 export const mediaKindOf = mediaKind
@@ -26,7 +26,8 @@ const NOT_MEDIA_SUFFIX = /(size|sizes|count|seed|flag|scale|strength|steps|durat
 export function isMediaParam(name: string, spec: ParamSpec = {} as ParamSpec): boolean {
   const n = String(name || '').toLowerCase()
   const t = String(spec?.type || '').toLowerCase()
-  if (t === 'boolean' || t === 'number' || t === 'integer') return false
+  if (t === 'boolean' || t === 'number' || t === 'integer' || spec.options?.length) return false
+  if (t === 'array' && spec.items?.type && spec.items.type !== 'string') return false
   if (!MEDIA_NAME.test(n)) return false
   // URI-ish: an explicit uri format, an array of them, or a plain string.
   const uriish = spec?.format === 'uri' || t === 'array' || t === 'string' || !t
@@ -95,40 +96,166 @@ export function pickInputParam(schema: ParamSchema | null | undefined, sourceUrl
 /* ───────────────────────── widget types ───────────────────────── */
 
 export function getParamType(name: string, spec: ParamSpec = {} as ParamSpec): ParamType {
-  if (isMediaParam(name, spec)) return String(spec?.type || '').toLowerCase() === 'array' ? 'image_array' : 'image'
-  if (spec.options && spec.options.length > 0) return 'select'
-  if (spec.type === 'number' && spec.min !== undefined && spec.max !== undefined) return 'range'
-  if (isScaleParam(name, spec)) return 'range'
-  if (spec.type === 'number') return 'number'
+  if (spec.options?.length) return 'select'
+  if (spec.type === 'array' && spec.items?.options?.length) return 'select_array'
+  if (isMediaParam(name, spec)) return spec.type === 'array' ? 'image_array' : 'image'
+  if (['number', 'integer'].includes(spec.type)) {
+    if (spec.min !== undefined && spec.max !== undefined) return 'range'
+    return 'number'
+  }
   if (spec.type === 'boolean') return 'boolean'
+  if (spec.type === 'object' || spec.type === 'array') return 'json'
   return 'string'
 }
 
-export function isScaleParam(name: string, spec: ParamSpec = {} as ParamSpec): boolean {
-  const t = String(spec?.type || '').toLowerCase()
-  if (t !== 'number' && t !== 'integer') return false
-  const n = String(name || '').toLowerCase()
-  return /lora|adapter/.test(n) && /scale|strength/.test(n)
+/** A slider is only useful for a small, discrete set of legal stops. */
+export function sliderBounds(spec: ParamSpec) {
+  const { min, max } = spec
+  const integer = spec.type === 'integer' || spec.integer
+  const step = spec.multipleOf ?? spec.step ?? (integer ? 1 : undefined)
+  if (min == null || max == null || !Number.isFinite(max - min) || max <= min || !step || step < 0 || (max - min) / step > 100) return null
+  if (spec.exclusiveMinimum === true || typeof spec.exclusiveMinimum === 'number' || spec.exclusiveMaximum === true || typeof spec.exclusiveMaximum === 'number') return null
+  if (spec.multipleOf != null && min % spec.multipleOf !== 0) return null
+  if (integer && (!Number.isInteger(min) || !Number.isInteger(step))) return null
+  return { min, max, step }
 }
 
-export function sliderBounds(name: string, spec: ParamSpec) {
-  const lo = spec.min
-  const hi = spec.max
-  if (lo !== undefined && hi !== undefined && Number(hi) > Number(lo)) return { min: Number(lo), max: Number(hi), step: rangeStep(spec) }
-  if (isScaleParam(name, spec)) return { min: 0, max: 2, step: 0.05 }
+/* ───────────────────────── submission constraints ───────────────────────── */
+
+/** Match old persisted string-valued selections without confusing typed choices. */
+export function optionIndex(options: ParamOption[], value: unknown): number {
+  const exact = options.findIndex((option) => Object.is(option, value))
+  if (exact !== -1 || typeof value !== 'string' || value === '') return exact
+  return options.findIndex((option) => option !== null && String(option) === value)
+}
+
+function parsedValue(value: unknown, spec: Partial<ParamSpec>): unknown {
+  if (spec.options?.length) {
+    const index = optionIndex(spec.options, value)
+    if (index >= 0) return spec.options[index]
+  }
+  if (spec.type === 'boolean') {
+    if (value === 'true' || value === '1' || value === 1) return true
+    if (value === 'false' || value === '0' || value === 0) return false
+  }
+  if (typeof value === 'string' && value.trim()) {
+    if (spec.type === 'number' || spec.type === 'integer') return Number(value)
+    if (spec.type === 'array' || spec.type === 'object') {
+      try { value = JSON.parse(value) } catch { /* Validate the unparsed draft. */ }
+    }
+  }
+  if (spec.type === 'array' && Array.isArray(value) && spec.items) {
+    const items = spec.items
+    return value.map((item) => parsedValue(item, items))
+  }
+  if (spec.type === 'object' && value && typeof value === 'object' && !Array.isArray(value)) {
+    return Object.fromEntries(Object.entries(value).map(([key, property]) => {
+      const shape = spec.properties?.[key] ?? spec.additionalProperties
+      return [key, typeof shape === 'object' ? parsedValue(property, shape) : property]
+    }))
+  }
+  return value
+}
+
+function absent(value: unknown, spec: Partial<ParamSpec>): boolean {
+  return value === undefined || (value === null && !spec.nullable && !spec.options?.includes(null)) ||
+    (value === '' && !spec.options?.includes(''))
+}
+
+function uriError(value: string, media: boolean) {
+  try {
+    const { protocol, hostname, pathname } = new URL(value)
+    if (!media) return null
+    if (protocol === 'r2:' && (hostname || pathname)) return null
+    if (/^https?:\/\//i.test(value) && (protocol === 'https:' || protocol === 'http:') && hostname) return null
+    if (protocol === 'data:' && pathname.includes(',')) return null
+  } catch { /* Fall through to the actionable error. */ }
+  return media ? 'Use an HTTP(S) URL, upload a file, or pick one from storage.' : 'Enter a valid URL.'
+}
+
+function valueError(value: unknown, spec: Partial<ParamSpec>, media = false): string | null {
+  if (absent(value, spec)) return spec.required ? 'This parameter is required.' : null
+  if (spec.options?.length && optionIndex(spec.options, value) === -1) return 'Choose one of the available options.'
+  if (value === null && (spec.nullable || spec.options?.includes(null))) return null
+  const typed = parsedValue(value, spec)
+  if (spec.type === 'number' || spec.type === 'integer') {
+    if (typeof typed !== 'number' || !Number.isFinite(typed)) return 'Enter a number.'
+    if ((spec.type === 'integer' || spec.integer) && !Number.isInteger(typed)) return 'Enter a whole number.'
+    const min = typeof spec.exclusiveMinimum === 'number' ? spec.exclusiveMinimum : spec.min
+    const max = typeof spec.exclusiveMaximum === 'number' ? spec.exclusiveMaximum : spec.max
+    const strictMin = !!spec.exclusiveMinimum || spec.exclusiveMinimum === 0
+    const strictMax = !!spec.exclusiveMaximum || spec.exclusiveMaximum === 0
+    if (min !== undefined && (typed < min || (strictMin && typed === min))) return `Enter a number ${strictMin ? 'greater than' : 'at least'} ${min}.`
+    if (max !== undefined && (typed > max || (strictMax && typed === max))) return `Enter a number ${strictMax ? 'less than' : 'at most'} ${max}.`
+    const unit = spec.multipleOf ?? spec.step
+    if (unit && unit > 0) {
+      const ratio = (typed - (spec.multipleOf == null ? spec.min ?? 0 : 0)) / unit
+      if (Math.abs(ratio - Math.round(ratio)) > 1e-8) return spec.multipleOf != null
+        ? `Enter a multiple of ${unit}.` : `Use increments of ${unit}${spec.min != null ? ` from ${spec.min}` : ''}.`
+    }
+  }
+  if (spec.type === 'boolean' && typeof typed !== 'boolean') return 'Choose on or off.'
+  if (spec.type === 'array') {
+    if (!Array.isArray(typed)) return 'Enter a JSON list, such as ["value"].'
+    const min = spec.minItems ?? (spec.required ? 1 : 0)
+    if (typed.length < min) return `Add at least ${min} ${min === 1 ? 'entry' : 'entries'}.`
+    if (spec.maxItems != null && typed.length > spec.maxItems) return `Use at most ${spec.maxItems} entries.`
+    if (spec.uniqueItems && new Set(typed.map(stableStringify)).size < typed.length) return 'Remove duplicate entries.'
+    if (spec.items || media) {
+      for (const [i, item] of typed.entries()) {
+        const error = valueError(item, { ...(media ? { type: 'string' } : {}), ...spec.items, required: true }, media)
+        if (error) return `Entry ${i + 1}: ${error}`
+      }
+    }
+  }
+  if (spec.type === 'object') {
+    if (typed === null || typeof typed !== 'object' || Array.isArray(typed)) return 'Enter a JSON object, such as {"key": "value"}.'
+    const object = typed as Record<string, unknown>
+    for (const [key, property] of Object.entries(spec.properties ?? {})) {
+      const error = valueError(Object.hasOwn(object, key) ? object[key] : undefined, property)
+      if (error) return `${key}: ${error}`
+    }
+    for (const [key, property] of Object.entries(object)) {
+      if (Object.hasOwn(spec.properties ?? {}, key)) continue
+      if (spec.additionalProperties === false) return `Remove the unsupported property ${key}.`
+      if (typeof spec.additionalProperties === 'object') {
+        const error = valueError(property, spec.additionalProperties)
+        if (error) return `${key}: ${error}`
+      }
+    }
+  }
+  if (spec.type === 'string' || media && spec.type !== 'array') {
+    if (typeof typed !== 'string') return 'Enter text.'
+    if (spec.required && !typed.trim() && !spec.options?.includes('')) return 'This parameter is required.'
+    const length = [...typed].length
+    if (spec.minLength != null && length < spec.minLength) return `Enter at least ${spec.minLength} characters.`
+    if (spec.maxLength != null && length > spec.maxLength) return `Enter at most ${spec.maxLength} characters.`
+    if (spec.pattern) {
+      try { if (!new RegExp(spec.pattern, 'u').test(typed)) return `Match the required pattern: ${spec.pattern}` } catch { /* Invalid provider pattern. */ }
+    }
+    if (media || spec.format === 'uri' || spec.format === 'url') return uriError(typed, media)
+  }
   return null
 }
 
-export function rangeStep(spec: ParamSpec): number {
-  if (spec.step !== undefined && spec.step !== null) return Number(spec.step)
-  const t = String(spec?.type || '').toLowerCase()
-  if (t === 'integer') return 1
-  const lo = Number(spec.min), hi = Number(spec.max)
-  if (!(hi > lo) || !isFinite(hi - lo)) return 1
-  const raw = (hi - lo) / 100
-  const mag = 10 ** Math.floor(Math.log10(raw))
-  const norm = raw / mag
-  return (norm >= 5 ? 5 : norm >= 2 ? 2 : 1) * mag
+export function parameterErrors(schema: ParamSchema | null | undefined, params: Record<string, unknown>): Record<string, string> {
+  const errors: [string, string][] = []
+  for (const [name, spec] of Object.entries(schema?.params ?? {})) {
+    const value = Object.hasOwn(params, name) ? params[name] : spec.default
+    const error = valueError(value, spec, isMediaParam(name, spec) && !isLoraParam(name, spec) && !spec.options?.length)
+    if (error) errors.push([name, error])
+  }
+  return Object.fromEntries(errors)
+}
+
+/** Convert validated drafts to wire types; leave optional omissions out. */
+export function submissionParams(schema: ParamSchema | null | undefined, params: Record<string, unknown>): Record<string, unknown> {
+  return Object.fromEntries(Object.entries(params).flatMap(([name, value]) => {
+    const spec = schema?.params[name]
+    if (!spec) return [[name, value]]
+    if (absent(value, spec)) return []
+    return [[name, parsedValue(value, spec)]]
+  }))
 }
 
 /* ───────────────────────── LoRA parameters ───────────────────────── */
@@ -137,7 +264,7 @@ export function rangeStep(spec: ParamSpec): number {
 export function isLoraParam(name: string, spec: ParamSpec = {} as ParamSpec): boolean {
   const n = String(name || '').toLowerCase()
   const t = String(spec?.type || '').toLowerCase()
-  if (t === 'number' || t === 'integer' || t === 'boolean') return false
+  if (t === 'number' || t === 'integer' || t === 'boolean' || spec.options?.length) return false
   if (n === 'extra_lora' || n === 'extra_lora_weights' || /(^|_)replicate_weights$/.test(n)) return true
   if (/lora_weights|_lora_url$/.test(n)) return true
   if (/scale|strength|weight|multiplier/.test(n)) return false
@@ -201,20 +328,20 @@ export function loraParamOf(schema: ParamSchema | null | undefined): LoraParamTa
 }
 
 /** Append (or replace, for single-value params) one normalised LoRA entry. */
-export function withLoraEntry(current: unknown, path: string, scale = 1, multiple = true): unknown {
+export function withLoraEntry(current: unknown, path: string, scale = 1, multiple = true, pathsOnly = false): unknown {
   const p = fixLoraPath(path)
   if (!p) return current
   const s = Number.isFinite(Number(scale)) ? Number(scale) : 1
   if (!multiple) return p
   const list = normalizeLoraEntries(current)
-  if (list.some((e) => e.path === p)) return list.map((e) => ({ ...e }))
-  return [...list, { path: p, scale: s }]
+  if (!list.some((e) => e.path === p)) list.push({ path: p, scale: s })
+  return pathsOnly ? list.map((item) => item.path) : list
 }
 
 /** Remove one entry; an empty list becomes '' so the Worker drops the key. */
-export function withoutLoraEntry(current: unknown, path: string, multiple = true): unknown {
+export function withoutLoraEntry(current: unknown, path: string, multiple = true, pathsOnly = false): unknown {
   const p = fixLoraPath(path)
   if (!multiple) return String(current ?? '').trim() === p ? '' : current
   const list = normalizeLoraEntries(current).filter((e) => e.path !== p)
-  return list.length ? list : ''
+  return list.length ? (pathsOnly ? list.map((item) => item.path) : list) : ''
 }

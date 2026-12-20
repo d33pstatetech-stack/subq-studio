@@ -7,7 +7,7 @@ import {
 import ModelBrowser, { type ModelFilters } from '../components/ModelBrowser'
 import ParamForm from '../components/ParamForm'
 import {
-  loraParamOf, normalizeLoraEntries, findInputParam, withLoraEntry, withoutLoraEntry,
+  loraParamOf, normalizeLoraEntries, findInputParam, parameterErrors, submissionParams, withLoraEntry, withoutLoraEntry,
 } from '../lib/params'
 import LoraDialog from '../components/LoraDialog'
 import UpscaleDialog from '../components/UpscaleDialog'
@@ -87,7 +87,6 @@ export default function GeneratePage() {
 
   const provider: ProviderId = selected?.provider || 'muapi'
   const debouncedQuery = useDebounced(query, 250)
-  const debouncedParams = useDebounced(stableStringify(params), 600)
 
   /* ── providers ── */
   useEffect(() => {
@@ -262,7 +261,8 @@ export default function GeneratePage() {
     setRun({ ...EMPTY_RUN, phase: 'submitting', startedAt: Date.now() })
     try {
       const promptField = detail.paramSchema.params.prompt
-      const res = await generate({ provider: selected.provider, modelId: selected.id, params, prompt: promptField || !Object.keys(detail.paramSchema.params).length ? prompt : undefined, enhancementId })
+      const res = await generate({ provider: selected.provider, modelId: selected.id, params: requestParams,
+        prompt: promptField || !Object.keys(detail.paramSchema.params).length ? prompt : undefined, enhancementId })
       if (!res.requestId) throw new Error('The provider did not return a job ID. Check provider history before retrying.')
       if (seq !== genSeq.current) return
       const pending: RunState = { phase: 'polling', submitted: res, prediction: null, startedAt: Date.now(), error: null, elapsedMs: null }
@@ -412,10 +412,20 @@ export default function GeneratePage() {
     toast('URL copied', 'info', 'This model accepts no media input of that kind, so the URL is on your clipboard.')
   }
 
+  const errors = useMemo(() => parameterErrors(detail?.paramSchema, { ...params, prompt: prompt.trim() }), [detail, params, prompt])
+  const parameterErrorNames = Object.keys(errors).filter((name) => name !== 'prompt')
+  const requestParams = useMemo(() => {
+    const draft = { ...params }
+    delete draft.prompt // the composer sends its prompt separately
+    return submissionParams(detail?.paramSchema, draft)
+  }, [detail, params])
+  const paramsJson = stableStringify(requestParams)
+  const debouncedParams = useDebounced(paramsJson, 600)
+
   /* ── cost estimate: cached, debounced, only when the server has a live quote ── */
-  const liveEstimate = !!selected?.dynamic_pricing && !!detail?.model?.estimate_endpoint
+  const liveEstimate = !!selected?.dynamic_pricing && !!detail?.model?.estimate_endpoint && !parameterErrorNames.length
   useEffect(() => {
-    if (!selected || !liveEstimate) return
+    if (!selected || !liveEstimate || paramsJson !== debouncedParams) return
     const key = `${selected.provider}:${selected.id}|${debouncedParams}`
     const hit = quoteCache.current.get(key)
     if (hit) { setQuote({ key, cost: hit.cost, source: hit.source }); return }
@@ -429,8 +439,8 @@ export default function GeneratePage() {
       if (live) setQuote({ key, ...entry })
     }).catch(() => {})
     return () => { live = false }
-  }, [selected, debouncedParams, liveEstimate])
-  const quoteKey = selected ? `${selected.provider}:${selected.id}|${debouncedParams}` : ''
+  }, [selected, debouncedParams, liveEstimate, paramsJson])
+  const quoteKey = selected ? `${selected.provider}:${selected.id}|${paramsJson}` : ''
   const cost = quote?.key === quoteKey ? quote.cost : selected?.cost || 0
   const costStale = liveEstimate && quote?.key !== quoteKey
 
@@ -447,7 +457,7 @@ export default function GeneratePage() {
 
   function addLora(value: string, entry: Lora) {
     if (loraTarget) {
-      setParams((p) => ({ ...p, [loraTarget.name]: withLoraEntry(p[loraTarget.name], value, 1, loraTarget.multiple) }))
+      setParams((p) => ({ ...p, [loraTarget.name]: withLoraEntry(p[loraTarget.name], value, 1, loraTarget.multiple, loraTarget.spec.items?.type === 'string') }))
       setPinned((xs) => (xs.some((x) => x.value === value) ? xs : [...xs, { name: entry.name, value }]))
       toast('LoRA added', 'success', `${entry.name} → ${loraTarget.name}`)
     } else {
@@ -458,27 +468,20 @@ export default function GeneratePage() {
 
   function removeLora(value: string) {
     if (!loraTarget) return
-    setParams((p) => ({ ...p, [loraTarget.name]: withoutLoraEntry(p[loraTarget.name], value, loraTarget.multiple) }))
+    setParams((p) => ({ ...p, [loraTarget.name]: withoutLoraEntry(p[loraTarget.name], value, loraTarget.multiple, loraTarget.spec.items?.type === 'string') }))
     setPinned((xs) => xs.filter((x) => x.value !== value))
   }
 
-  /* ── validation + previews ── */
-  const missingRequired = useMemo(() => {
-    if (!detail) return []
-    return Object.entries(detail.paramSchema.params)
-      .filter(([n, s]) => s.required && n !== 'prompt' && (params[n] == null || params[n] === '' || (Array.isArray(params[n]) && !(params[n] as unknown[]).length)))
-      .map(([n, s]) => s.title || n.replace(/_/g, ' '))
-  }, [detail, params])
-
+  /* ── request preview ── */
   const payloadPreview = useMemo(
-    () => JSON.stringify({ provider, modelId: selected?.id, prompt: prompt.slice(0, 200), ...params }, null, 2),
-    [provider, selected, prompt, params],
+    () => JSON.stringify({ provider, modelId: selected?.id, prompt: prompt.slice(0, 200), ...requestParams }, null, 2),
+    [provider, selected, prompt, requestParams],
   )
 
   const schemaReady = !!selected && detail?.model.id === selected.id && detail.model.provider === selected.provider
   const needsPrompt = !detail || !Object.keys(detail.paramSchema.params).length || !!detail.paramSchema.params.prompt?.required
   const resumable = run.phase === 'error' && !!run.submitted && restoreRun().submitted?.requestId === run.submitted.requestId
-  const canGenerate = !resumable && schemaReady && (!needsPrompt || !!prompt.trim()) && !missingRequired.length && run.phase !== 'polling' && run.phase !== 'submitting'
+  const canGenerate = !resumable && schemaReady && (!needsPrompt || !!prompt.trim()) && !Object.keys(errors).length && run.phase !== 'polling' && run.phase !== 'submitting'
   canGenerateRef.current = canGenerate
   const busy = run.phase === 'polling' || run.phase === 'submitting'
 
@@ -514,9 +517,9 @@ export default function GeneratePage() {
               <span className="grid size-9 shrink-0 place-items-center rounded-lg bg-accent/15 text-accent-soft ring-1 ring-accent/30">
                 <Icon name={selected.group_of === 'video' ? 'video' : selected.group_of === 'audio' ? 'audio' : selected.group_of === '3d' ? 'cube' : 'image'} />
               </span>
-              <div className="min-w-0 flex-1">
-                <p className="truncate text-fine font-semibold text-t1" title={selected.name}>{selected.name}</p>
-                <p className="truncate text-micro text-t3">{selected.category}{selected.family ? ` · ${selected.family}` : ''}</p>
+              <div className="min-w-0 flex-[1_1_12rem]">
+                <p className="wrap-anywhere text-fine font-semibold text-t1">{selected.name}</p>
+                <p className="wrap-anywhere text-micro text-t3">{selected.category}{selected.family ? ` · ${selected.family}` : ''}</p>
               </div>
               <ProviderBadge provider={selected.provider} />
               {selected.cost ? <Badge tone="neutral">{fmtMoney(selected.cost, selected.cost_currency)}</Badge> : null}
@@ -544,14 +547,17 @@ export default function GeneratePage() {
           <div className="flex flex-wrap items-center gap-2">
             <Segmented value={tab} onChange={setTab} label="Composer sections" options={[{ value: 'prompt', label: 'Prompt', icon: 'text' }, { value: 'params', label: 'Parameters', icon: 'settings' }]} />
             <span className="ml-auto text-micro text-t3" aria-live="polite">
-              {missingRequired.length ? <span className="text-warn">{missingRequired.length} required missing</span> : selected?.dynamic_pricing ? 'price scales with params' : ''}
+              {parameterErrorNames.length ? <span className="text-warn">{parameterErrorNames.length} to fix</span> : selected?.dynamic_pricing ? 'price scales with params' : ''}
             </span>
           </div>
 
           {tab === 'prompt' ? (
             <div className="flex min-h-0 flex-col gap-2">
               <Textarea rows={6} value={prompt} onChange={(e) => setPrompt(e.target.value)} placeholder="Describe what you want to generate…"
-                className="min-h-32 resize-y" aria-label="Prompt" />
+                minLength={detail?.paramSchema.params.prompt?.minLength} maxLength={detail?.paramSchema.params.prompt?.maxLength}
+                className="min-h-32 resize-y" aria-label="Prompt" aria-required={needsPrompt}
+                aria-invalid={!!prompt.trim() && !!errors.prompt} aria-describedby={prompt.trim() && errors.prompt ? 'generation-prompt-error' : undefined} />
+              {prompt.trim() && errors.prompt ? <p id="generation-prompt-error" role="alert" className="text-micro text-crit">{errors.prompt}</p> : null}
               <div className="flex flex-wrap items-center gap-1.5">
                 <Button size="sm" variant="primary" onClick={doEnhance} disabled={enhancing || !selected} loading={enhancing}>
                   <Icon name="sparkles" size={13} /> Enhance
@@ -614,10 +620,7 @@ export default function GeneratePage() {
             loadingDetail ? <div className="grid place-items-center py-10" aria-busy="true"><Spinner /><span className="sr-only">Loading parameters…</span></div>
               : detail ? <div className="min-h-0 overflow-y-auto pr-1">
                   <ParamForm schema={detail.paramSchema} params={params} provider={provider}
-                    errors={Object.fromEntries(missingRequired.map((label) => {
-                      const entry = Object.entries(detail.paramSchema.params).find(([n, s]) => (s.title || n.replace(/_/g, ' ')) === label)
-                      return [entry?.[0] ?? label, `${label} is required`]
-                    }))}
+                    errors={errors}
                     onChange={(name, value) => setParams((p) => ({ ...p, [name]: value }))} />
                 </div>
               : <p className="py-6 text-center text-micro text-t3">Select a model to see its parameters.</p>
@@ -641,7 +644,11 @@ export default function GeneratePage() {
                   <Icon name="play" size={13} /> Generate
                 </Button>}
           </div>
-          {missingRequired.length ? <p className="text-micro text-warn">Required: {missingRequired.join(', ')}</p> : null}
+          {tab === 'prompt' && parameterErrorNames.length ? (
+            <Button variant="ghost" size="sm" className="self-start text-warn" onClick={() => setTab('params')}>
+              Review parameters ({parameterErrorNames.length} to fix)
+            </Button>
+          ) : null}
           {showPayload ? (
             <div className="flex flex-col gap-1">
               <p className="text-micro text-t3">Your inputs, before the server coerces types and applies schema defaults.</p>

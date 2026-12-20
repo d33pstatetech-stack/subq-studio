@@ -206,6 +206,10 @@ collection (models arrive with their full `latest_version` schema), so a full
 ~1000-model harvest stays inside the Workers free-plan subrequest budget; the
 default cap is 1000 (`REPLICATE_SYNC_MAX_MODELS`).
 
+Generate and pipeline parameter controls use the per-model schema stored in the
+catalog. After updating schema normalization or when a provider changes its
+model options, use **Sync catalog from providers** to refresh stored schemas.
+
 ## Security
 
 - A Cloudflare Access application (`subq-studio`, self-hosted on

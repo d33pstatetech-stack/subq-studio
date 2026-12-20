@@ -54,10 +54,10 @@ export default function ModelBrowser({
       </div>
 
       <div className="flex flex-wrap items-center gap-1.5">
-        <Segmented size="sm" value={filters.provider} label="Filter by provider"
+        <Segmented size="sm" value={filters.provider} label="Filter by provider" className="max-w-full flex-wrap"
           onChange={(provider) => setFilters((f) => ({ ...f, provider, category: 'all' }))}
           options={[{ value: 'all' as const, label: 'All' }, ...providers.map((p) => ({ value: p.id, label: p.label }))]} />
-        <Segmented size="sm" value={filters.group} label="Filter by modality"
+        <Segmented size="sm" value={filters.group} label="Filter by modality" className="max-w-full flex-wrap"
           onChange={(group) => setFilters((f) => ({ ...f, group, category: 'all' }))}
           options={[{ value: 'all', label: 'Any' }, { value: 'image', label: 'Image', icon: 'image' }, { value: 'video', label: 'Video', icon: 'video' }, { value: 'audio', label: 'Audio', icon: 'audio' }, { value: '3d', label: '3D', icon: 'cube' }]} />
       </div>
@@ -70,7 +70,7 @@ export default function ModelBrowser({
       </div>
 
       <div className={cn('-mr-1 flex min-h-0 flex-col gap-1 overflow-y-auto pr-1', compact ? 'max-h-[60dvh]' : 'flex-1')}
-        role="listbox" aria-label="Models">
+        role="group" aria-label="Models">
         {loading ? (
           Array.from({ length: 8 }).map((_, i) => <Skeleton key={i} className="h-14 w-full" />)
         ) : models.length === 0 ? (
@@ -81,23 +81,16 @@ export default function ModelBrowser({
           const key = `${m.provider}:${m.id}`
           const active = key === selectedKey
           return (
-            <button key={key} role="option" aria-selected={active} onClick={() => onSelect(m)}
-              className={cn('group flex w-full items-start gap-2.5 rounded-xl border px-2.5 py-2 text-left transition-colors',
+            <button key={key} type="button" aria-pressed={active} onClick={() => onSelect(m)}
+              className={cn('group w-full shrink-0 space-y-1.5 rounded-xl border px-2.5 py-2 text-left transition-colors',
                 active ? 'border-accent/50 bg-accent/10' : 'border-transparent hover:border-line hover:bg-s2')}>
-              <span className={cn('mt-0.5 grid size-8 shrink-0 place-items-center rounded-lg border',
-                active ? 'border-accent/40 bg-accent/15 text-accent-soft' : 'border-line bg-s2 text-t3 group-hover:text-t2')}>
-                <Icon name={GROUP_ICON[m.group_of || ''] || 'text'} size={14} />
-              </span>
-              <span className="min-w-0 flex-1">
-                <span className="flex items-center gap-1.5">
-                  <span className="truncate text-fine font-semibold text-t1">{m.name}</span>
-                  {m.run_count > 0 ? <Badge tone="neutral" className="shrink-0">{m.run_count}</Badge> : null}
-                </span>
-                <span className="mt-0.5 flex items-center gap-1.5 text-micro text-t3">
-                  <ProviderBadge provider={m.provider} className="!py-0" />
-                  <span className="truncate">{m.family || m.category || 'model'}</span>
-                  {m.cost ? <span className="ml-auto shrink-0 tabular-nums">{fmtMoney(m.cost, m.cost_currency)}</span> : null}
-                </span>
+              <span className="block wrap-anywhere text-fine font-semibold text-t1">{m.name}</span>
+              <span className="flex flex-wrap items-center gap-x-2 gap-y-1 text-micro text-t3">
+                <Icon name={GROUP_ICON[m.group_of || ''] || 'text'} size={14} className="shrink-0" />
+                <ProviderBadge provider={m.provider} className="!py-0" />
+                <span className="wrap-anywhere">{m.family || m.category || 'model'}</span>
+                {m.run_count > 0 ? <Badge tone="neutral" className="shrink-0">{m.run_count}</Badge> : null}
+                {m.cost ? <span className="ml-auto tabular-nums">{fmtMoney(m.cost, m.cost_currency)}</span> : null}
               </span>
             </button>
           )

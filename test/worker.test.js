@@ -1,10 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { buildApiBody, normalizeLoraItems, withPrompt, mediaInputParams } from '../src/lib/params.js';
+import { buildApiBody, normalizeLoraItems, withPrompt, mediaInputParams, validateParams } from '../src/lib/params.js';
 import { enhancementRejectReason, accumulateDelta, createAccumulator, buildEnhancerSystemPrompt } from '../src/lib/enhancer.js';
 import { resolveGuideKey, isExcludedModel } from '../src/lib/prompt-guides.js';
 import { normName } from '../src/lib/lora.js';
-import { normalizeMuapiCatalog, normalizeReplicateModel, normalizeWavespeedCatalog, replicateInputSchema } from '../src/lib/catalog.js';
+import { normalizeMuapiCatalog, normalizeReplicateModel, normalizeWavespeedCatalog, replicateInputSchema, patchStoredModelSchema } from '../src/lib/catalog.js';
 import { parseRange } from '../src/lib/http.js';
 import { muapi } from '../src/lib/providers/muapi.js';
 import { replicate } from '../src/lib/providers/replicate.js';
@@ -136,7 +136,7 @@ test('WaveSpeed catalog rows carry endpoint, group and normalized schema', () =>
   assert.equal(r.id, 'wavespeed-ai/flux-dev-lora');
   assert.equal(r.group_of, 'image');
   assert.equal(r.endpoint, '/api/v3/wavespeed-ai/flux-dev-lora');
-  assert.equal(r.schema.steps.type, 'number');
+  assert.equal(r.schema.steps.type, 'integer');
   assert.equal(r.schema.steps.default, 28);
   assert.deepEqual(r.schema.size.options, ['1024x1024', '768x768']);
   assert.equal(r.schema.prompt.required, true);
@@ -185,10 +185,300 @@ test('Replicate input schema reads components.schemas.Input', () => {
     },
   });
   assert.equal(params.prompt.required, true);
-  assert.equal(params.num_outputs.type, 'number');
+  assert.equal(params.num_outputs.type, 'integer');
   assert.equal(params.num_outputs.max, 4);
   assert.equal(params.go_fast.type, 'boolean');
   assert.deepEqual(defaults, { num_outputs: 1, go_fast: true });
+});
+
+test('Replicate schema normalization resolves $ref, allOf enums, x-order, and integer types', () => {
+  const { params, defaults } = replicateInputSchema({
+    openapi_schema: {
+      components: {
+        schemas: {
+          model: { type: 'string', enum: ['dev', 'schnell'], title: 'model', description: 'An enumeration.' },
+          aspect_ratio: { type: 'string', enum: ['1:1', '16:9', 'custom'], title: 'aspect_ratio', description: 'An enumeration.' },
+          Input: {
+            type: 'object',
+            required: ['prompt'],
+            properties: {
+              seed: { type: 'integer', title: 'Seed', 'x-order': 3 },
+              model: {
+                allOf: [{ $ref: '#/components/schemas/model' }],
+                default: 'dev',
+                description: 'Which model to run inference with.',
+                'x-order': 1,
+              },
+              aspect_ratio: {
+                $ref: '#/components/schemas/aspect_ratio',
+                default: '1:1',
+                'x-order': 2,
+              },
+              prompt: { type: 'string', minLength: 1, 'x-order': 0 },
+              width: { type: 'integer', minimum: 256, maximum: 1440, multipleOf: 16, 'x-order': 4 },
+            },
+          },
+        },
+      },
+    },
+  });
+  assert.deepEqual(Object.keys(params), ['prompt', 'model', 'aspect_ratio', 'seed', 'width']);
+  assert.deepEqual(params.model.options, ['dev', 'schnell']);
+  assert.equal(params.model.description, 'Which model to run inference with.');
+  assert.equal(params.model.default, 'dev');
+  assert.deepEqual(params.aspect_ratio.options, ['1:1', '16:9', 'custom']);
+  assert.equal(params.width.type, 'integer');
+  assert.equal(params.width.multipleOf, 16);
+  assert.deepEqual(defaults, { model: 'dev', aspect_ratio: '1:1' });
+});
+
+test('MuAPI schema normalization preserves const, typed enums, nested $ref items, numeric/string/array/object constraints, and unions', () => {
+  const spec = {
+    components: {
+      schemas: {
+        LoraItem: {
+          type: 'object',
+          required: ['path', 'scale'],
+          additionalProperties: false,
+          properties: {
+            path: { type: 'string', minLength: 1 },
+            scale: { type: 'number', minimum: 0, maximum: 4 },
+          },
+        },
+        DemoRequest: {
+          type: 'object',
+          required: ['prompt'],
+          properties: {
+            prompt: { type: 'string', minLength: 3, maxLength: 500, pattern: '^[A-Za-z0-9 ]+$' },
+            duration: { type: 'integer', const: 4, default: 4 },
+            aspect_ratio: { type: 'string', const: '9:16', default: '16:9' },
+            style: { anyOf: [{ type: 'string', enum: ['raw', 'vivid'] }, { type: 'null' }], default: null },
+            image_url: { anyOf: [{ type: 'string', format: 'uri', minLength: 1, maxLength: 2083 }, { type: 'string' }, { type: 'null' }] },
+            num_layers: { anyOf: [{ type: 'integer', minimum: 1, maximum: 8 }, { type: 'string', const: 'auto' }], default: 'auto' },
+            stop: { anyOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' } }, { type: 'null' }] },
+            strength: { type: 'number', exclusiveMinimum: 0, exclusiveMaximum: 1, multipleOf: 0.05 },
+            lora_list: { type: 'array', items: { $ref: '#/components/schemas/LoraItem' }, minItems: 1, maxItems: 3, uniqueItems: true },
+            metadata: { type: 'object', additionalProperties: { type: 'integer', minimum: 0 } },
+            webhook_url: { type: 'string', format: 'uri' },
+          },
+        },
+      },
+    },
+    paths: {
+      '/api/v1/demo': {
+        post: {
+          requestBody: { content: { 'application/json': { schema: { $ref: '#/components/schemas/DemoRequest' } } } },
+        },
+      },
+    },
+  };
+  const [row] = normalizeMuapiCatalog({ models: [{ name: 'demo', endpoint: '/api/v1/demo', category: 'Text to Image' }] }, spec);
+  const s = row.schema;
+  assert.equal(s.webhook_url, undefined);
+  assert.equal(s.prompt.minLength, 3);
+  assert.equal(s.prompt.maxLength, 500);
+  assert.equal(s.prompt.pattern, '^[A-Za-z0-9 ]+$');
+  assert.equal(s.duration.type, 'integer');
+  assert.deepEqual(s.duration.options, [4]);
+  // Contradictory upstream default aligns to the single declared const.
+  assert.deepEqual(s.aspect_ratio.options, ['9:16']);
+  assert.equal(s.aspect_ratio.default, '9:16');
+  // Optional nullable enum omits default: null so select controls stay valid.
+  assert.deepEqual(s.style.options, ['raw', 'vivid']);
+  assert.equal(s.style.nullable, true);
+  assert.equal(s.style.default, undefined);
+  // [uri-string, plain-string, null] simplifies without over-constraining format: uri.
+  assert.deepEqual(s.image_url, { type: 'string', nullable: true });
+  // Multi-type unions preserve normalized branches for exact validation.
+  assert.equal(s.num_layers.type, 'any');
+  assert.equal(s.num_layers.anyOf.length, 2);
+  assert.equal(s.stop.nullable, true);
+  assert.equal(s.stop.anyOf.length, 2);
+  assert.equal(s.strength.exclusiveMinimum, 0);
+  assert.equal(s.strength.exclusiveMaximum, 1);
+  assert.equal(s.strength.multipleOf, 0.05);
+  assert.equal(s.lora_list.minItems, 1);
+  assert.equal(s.lora_list.maxItems, 3);
+  assert.equal(s.lora_list.uniqueItems, true);
+  assert.equal(s.lora_list.items.$ref, 'LoraItem');
+  assert.equal(s.lora_list.items.additionalProperties, false);
+  assert.equal(s.lora_list.items.properties.path.required, true);
+  assert.equal(s.lora_list.items.properties.scale.max, 4);
+  assert.deepEqual(s.metadata.additionalProperties, { type: 'integer', min: 0 });
+});
+
+test('WaveSpeed schema normalization preserves $defs refs, x-order-properties, oneOf, type arrays, and item constraints', () => {
+  const [row] = normalizeWavespeedCatalog({
+    data: [{
+      model_id: 'wavespeed-ai/demo/t2v',
+      name: 'Demo',
+      type: 'text-to-video',
+      api_schema: {
+        api_schemas: [{
+          api_path: '/api/v3/wavespeed-ai/demo/t2v',
+          request_schema: {
+            $defs: {
+              Weight: {
+                type: 'object',
+                required: ['path'],
+                properties: { path: { type: 'string' }, scale: { type: 'number', minimum: 0, maximum: 2 } },
+              },
+            },
+            'x-order-properties': ['prompt', 'duration', 'seed', 'loras'],
+            required: ['prompt'],
+            properties: {
+              loras: { type: 'array', items: { $ref: '#/$defs/Weight' }, maxItems: 4 },
+              seed: { type: ['integer', 'null'], minimum: -1 },
+              duration: { oneOf: [{ const: 5 }, { const: 10 }], default: 5 },
+              prompt: { type: 'string', minLength: 1 },
+            },
+          },
+        }],
+      },
+    }],
+  });
+  assert.deepEqual(Object.keys(row.schema), ['prompt', 'duration', 'seed', 'loras']);
+  assert.equal(row.schema.duration.type, 'integer');
+  assert.deepEqual(row.schema.duration.options, [5, 10]);
+  assert.equal(row.schema.seed.type, 'integer');
+  assert.equal(row.schema.seed.nullable, true);
+  assert.equal(row.schema.seed.min, -1);
+  assert.equal(row.schema.loras.maxItems, 4);
+  assert.equal(row.schema.loras.items.properties.path.required, true);
+  assert.equal(row.schema.loras.items.properties.scale.max, 2);
+});
+
+test('patchStoredModelSchema backfills verified stale Replicate rows without overwriting live options', () => {
+  const stale = {
+    prompt: { type: 'string', required: true },
+    model: { type: 'string', default: 'dev' },
+    aspect_ratio: { type: 'string', default: '1:1' },
+    output_format: { type: 'string', default: 'webp' },
+    megapixels: { type: 'string', default: '1' },
+    num_outputs: { type: 'number', min: 1, max: 4, default: 1 },
+  };
+  const patched = patchStoredModelSchema('replicate', 'd33pstatetech-stack/aznten-flux.1-dev-replicate', stale);
+  assert.deepEqual(patched.model.options, ['dev', 'schnell']);
+  assert.equal(patched.aspect_ratio.options.length, 12);
+  assert.deepEqual(patched.output_format.options, ['webp', 'jpg', 'png']);
+  assert.deepEqual(patched.megapixels.options, ['1', '0.25']);
+  assert.equal(patched.num_outputs.type, 'integer');
+
+  // Existing options are never overwritten.
+  const custom = { ...stale, model: { type: 'string', options: ['custom-only'] } };
+  const kept = patchStoredModelSchema('replicate', 'd33pstatetech-stack/aznten-flux.1-dev-replicate', custom);
+  assert.deepEqual(kept.model.options, ['custom-only']);
+
+  // Unverified or private models are untouched.
+  assert.equal(patchStoredModelSchema('replicate', 'd33pstatetech-stack/aznten_replicate', stale), stale);
+});
+
+test('buildApiBody and validateParams enforce typed options, integers, bounds, strings, arrays, objects, and unions', () => {
+  const schema = {
+    prompt: { type: 'string', required: true, minLength: 3, maxLength: 10 },
+    model: { type: 'string', options: ['dev', 'schnell'] },
+    outputs: { type: 'integer', options: [1, 2, 4], required: true },
+    megapixels: { type: 'string', options: ['1', '0.25'] },
+    steps: { type: 'integer', min: 1, max: 50 },
+    legacy_int: { type: 'number', integer: true, min: 0 },
+    width: { type: 'integer', min: 256, max: 1440, multipleOf: 16 },
+    scale: { type: 'number', exclusiveMinimum: 0, max: 1, step: 0.25 },
+    code: { type: 'string', pattern: '^[A-Z]{3}$' },
+    image_url: { type: 'string', format: 'uri' },
+    tags: { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 2, uniqueItems: true },
+    cfg: {
+      type: 'object',
+      properties: { mode: { type: 'string', required: true }, count: { type: 'integer', min: 1 } },
+      additionalProperties: false,
+    },
+    num_layers: { type: 'any', anyOf: [{ type: 'integer', min: 1, max: 8 }, { type: 'string', options: ['auto'] }] },
+    stop: { type: 'any', anyOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' } }], nullable: true },
+    exclusive_choice: { type: 'integer', oneOf: [{ type: 'integer', max: 10 }, { type: 'integer', min: 10 }] },
+  };
+
+  const goodInput = buildApiBody({
+    prompt: '😀😀😀',
+    model: 'dev',
+    outputs: '4',
+    megapixels: '1',
+    steps: '28',
+    legacy_int: '3',
+    width: '512',
+    scale: '0.5',
+    code: 'ABC',
+    image_url: 'https://cdn.example.com/a.png',
+    tags: '["one","two"]',
+    cfg: '{"mode":"fast","count":"2"}',
+    num_layers: '5',
+    stop: null,
+    exclusive_choice: '5',
+  }, schema);
+  assert.equal(goodInput.outputs, 4);
+  assert.equal(goodInput.steps, 28);
+  assert.equal(goodInput.width, 512);
+  assert.deepEqual(goodInput.tags, ['one', 'two']);
+  assert.deepEqual(goodInput.cfg, { mode: 'fast', count: 2 });
+  assert.equal(goodInput.num_layers, 5);
+  assert.equal(goodInput.stop, null);
+  assert.deepEqual(validateParams(goodInput, schema), {});
+
+  // 'auto' matches the second branch of num_layers.
+  const autoBody = buildApiBody({ prompt: 'cat', outputs: 1, num_layers: 'auto', stop: ['END'] }, schema);
+  assert.equal(autoBody.num_layers, 'auto');
+  assert.deepEqual(validateParams(autoBody, schema), {});
+
+  // Invalid values produce targeted per-field errors.
+  const badInput = buildApiBody({
+    prompt: '  ',
+    model: 'turbo',
+    outputs: '3',
+    megapixels: 1,
+    steps: '2.5',
+    legacy_int: '1.2',
+    width: '513',
+    scale: '0',
+    code: 'abc',
+    image_url: 'r2://uploads/unresolved.png',
+    tags: '["dup","dup"]',
+    cfg: '{"mode":"fast","extra":1}',
+    num_layers: 'bogus',
+    stop: 123,
+    exclusive_choice: '10',
+  }, schema);
+  const errs = validateParams(badInput, schema);
+  assert.match(errs.prompt, /required/i);
+  assert.match(errs.model, /options/i);
+  assert.match(errs.outputs, /options/i);
+  assert.match(errs.megapixels, /options/i);
+  assert.match(errs.steps, /whole number/i);
+  assert.match(errs.legacy_int, /whole number/i);
+  assert.match(errs.width, /multiple of 16/i);
+  assert.match(errs.scale, /greater than 0/i);
+  assert.match(errs.code, /pattern/i);
+  assert.match(errs.image_url, /storage references/i);
+  assert.match(errs.tags, /duplicate/i);
+  assert.match(errs.cfg, /unsupported property extra/i);
+  assert.ok(errs.num_layers);
+  assert.ok(errs.stop);
+  assert.match(errs.exclusive_choice, /mutually exclusive/i);
+
+  // Strict booleans, required minItems:0 arrays, and format-less media r2:// refs vs plain IDs.
+  const edgeSchema = {
+    flag: { type: 'boolean' },
+    empty_ok: { type: 'array', required: true, minItems: 0 },
+    images_list: { type: 'array' },
+    video_id: { type: 'string', minLength: 11, maxLength: 11 },
+  };
+  const edgeOk = buildApiBody({ flag: 'false', empty_ok: [], images_list: ['https://cdn.example.com/a.png'], video_id: 'dQw4w9WgXcQ' }, edgeSchema);
+  assert.equal(edgeOk.flag, false);
+  assert.deepEqual(edgeOk.empty_ok, []);
+  assert.deepEqual(validateParams(edgeOk, edgeSchema), {});
+
+  const edgeBad = buildApiBody({ flag: 'maybe', empty_ok: [], images_list: ['r2://uploads/unresolved.png'], video_id: 'dQw4w9WgXcQ' }, edgeSchema);
+  const edgeErrs = validateParams(edgeBad, edgeSchema);
+  assert.match(edgeErrs.flag, /on or off/i);
+  assert.match(edgeErrs.images_list, /storage references/i);
+  assert.equal(edgeErrs.video_id, undefined);
 });
 
 /* ── provider payload building ───────────────────────────────────────── */

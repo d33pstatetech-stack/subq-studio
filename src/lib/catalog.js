@@ -69,71 +69,626 @@ const TAG_TO_CATEGORY = {
   Other: 'Other',
 };
 
-// ─────────────────────────── MuAPI ───────────────────────────
+// ─────────────────────────── shared schema normalisation ───────────────────────────
+const MAX_SCHEMA_DEPTH = 8;
+const PRIMITIVE_TYPES = new Set(['string', 'integer', 'number', 'boolean', 'array', 'object']);
+const CONSTRAINT_KEYS = [
+  'type', 'enum', 'const', 'format', 'minimum', 'maximum', 'exclusiveMinimum', 'exclusiveMaximum',
+  'multipleOf', 'step', 'minLength', 'maxLength', 'pattern', 'minItems', 'maxItems', 'uniqueItems',
+  'items', 'properties', 'required', 'additionalProperties', 'anyOf', 'oneOf', 'allOf',
+];
+
+function isPrimitiveOption(v) {
+  return v === null || typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean';
+}
+
+function dedupeOptions(list) {
+  const out = [];
+  for (const v of list) {
+    if (!isPrimitiveOption(v)) continue;
+    if (!out.some((existing) => Object.is(existing, v))) out.push(v);
+  }
+  return out;
+}
+
+function inferTypeFromValues(values) {
+  const nonNull = values.filter((v) => v !== null);
+  if (!nonNull.length) return 'string';
+  const kinds = new Set(nonNull.map((v) => {
+    if (typeof v === 'number') return Number.isInteger(v) ? 'integer' : 'number';
+    return typeof v;
+  }));
+  if (kinds.size === 1) return [...kinds][0];
+  if (kinds.size === 2 && kinds.has('integer') && kinds.has('number')) return 'number';
+  return 'any';
+}
+
 function mapType(t) {
-  return { string: 'string', integer: 'number', number: 'number', boolean: 'boolean', array: 'array', object: 'object' }[t] || t || 'string';
+  const s = String(t || '').toLowerCase();
+  if (PRIMITIVE_TYPES.has(s)) return s;
+  return s || 'string';
 }
-function resolveRef(ref, schemas) {
-  if (!ref || !ref.startsWith('#/components/schemas/')) return null;
-  return schemas[ref.replace('#/components/schemas/', '')] || null;
+
+function shortRefName(ref) {
+  if (typeof ref !== 'string') return '';
+  const raw = ref.split('/').pop() || '';
+  const unescaped = raw.replace(/~1/g, '/').replace(/~0/g, '~');
+  try { return decodeURIComponent(unescaped); } catch { return unescaped; }
 }
-function extractProperty(name, prop, schemas, requiredFields) {
-  const r = { type: 'string' };
-  if (prop.$ref) {
-    const resolved = resolveRef(prop.$ref, schemas);
-    r.type = 'object'; r.$ref = prop.$ref.replace('#/components/schemas/', '');
-    if (resolved && resolved.title) r.title = resolved.title;
-  } else if (prop.anyOf) {
-    const nonNull = prop.anyOf.find((p) => p.type !== 'null');
-    if (nonNull) {
-      if (nonNull.$ref) { r.type = 'object'; r.$ref = nonNull.$ref.replace('#/components/schemas/', ''); }
-      else {
-        r.type = mapType(nonNull.type);
-        if (nonNull.format) r.format = nonNull.format;
-        if (nonNull.enum) r.options = nonNull.enum;
-        if (nonNull.minimum !== undefined) r.min = nonNull.minimum;
-        if (nonNull.maximum !== undefined) r.max = nonNull.maximum;
-      }
-    }
-    r.nullable = true;
-  } else if (prop.allOf) {
-    const merged = prop.allOf.find((p) => p.$ref || p.type);
-    if (merged) return extractProperty(name, merged, schemas, requiredFields);
+
+function resolveJsonPointer(ref, doc) {
+  if (!doc || typeof doc !== 'object' || typeof ref !== 'string' || !ref.startsWith('#/')) return null;
+  let cur = doc;
+  for (const seg of ref.slice(2).split('/')) {
+    const unescaped = seg.replace(/~1/g, '/').replace(/~0/g, '~');
+    let key = unescaped;
+    try { key = decodeURIComponent(unescaped); } catch { /* keep raw segment */ }
+    if (!cur || typeof cur !== 'object' || !Object.hasOwn(cur, key)) return null;
+    cur = cur[key];
+  }
+  return cur && typeof cur === 'object' ? cur : null;
+}
+
+function resolveRef(ref, ctx) {
+  if (typeof ref !== 'string' || !ref.startsWith('#/')) return null;
+  if (ref.startsWith('#/components/schemas/') && ctx.schemas) {
+    const name = shortRefName(ref);
+    if (ctx.schemas[name] && typeof ctx.schemas[name] === 'object') return ctx.schemas[name];
+  }
+  for (const doc of ctx.docs || []) {
+    const found = resolveJsonPointer(ref, doc);
+    if (found) return found;
+  }
+  return null;
+}
+
+function isNullSchema(node) {
+  if (!node || typeof node !== 'object') return false;
+  if (node.type === 'null') return true;
+  if (node.const === null) return true;
+  if (Array.isArray(node.enum) && node.enum.length === 1 && node.enum[0] === null) return true;
+  return false;
+}
+
+function lowerBoundOf(spec) {
+  if (typeof spec.exclusiveMinimum === 'number') {
+    if (typeof spec.min === 'number' && spec.min > spec.exclusiveMinimum) return { value: spec.min, strict: false };
+    return { value: spec.exclusiveMinimum, strict: true };
+  }
+  if (typeof spec.min === 'number') return { value: spec.min, strict: spec.exclusiveMinimum === true };
+  return null;
+}
+
+function upperBoundOf(spec) {
+  if (typeof spec.exclusiveMaximum === 'number') {
+    if (typeof spec.max === 'number' && spec.max < spec.exclusiveMaximum) return { value: spec.max, strict: false };
+    return { value: spec.exclusiveMaximum, strict: true };
+  }
+  if (typeof spec.max === 'number') return { value: spec.max, strict: spec.exclusiveMaximum === true };
+  return null;
+}
+
+function writeLowerBound(target, bound, preferBool = false) {
+  delete target.min;
+  delete target.exclusiveMinimum;
+  if (!bound) return;
+  if (bound.strict) {
+    if (preferBool) { target.min = bound.value; target.exclusiveMinimum = true; }
+    else target.exclusiveMinimum = bound.value;
   } else {
-    r.type = mapType(prop.type);
-    if (prop.format) r.format = prop.format;
-    if (prop.enum) r.options = prop.enum;
-    if (prop.minimum !== undefined) r.min = prop.minimum;
-    if (prop.maximum !== undefined) r.max = prop.maximum;
-    if (prop.items) {
-      r.items = {};
-      if (prop.items.$ref) r.items.$ref = prop.items.$ref.replace('#/components/schemas/', '');
-      else if (prop.items.type) r.items.type = mapType(prop.items.type);
+    target.min = bound.value;
+  }
+}
+
+function writeUpperBound(target, bound, preferBool = false) {
+  delete target.max;
+  delete target.exclusiveMaximum;
+  if (!bound) return;
+  if (bound.strict) {
+    if (preferBool) { target.max = bound.value; target.exclusiveMaximum = true; }
+    else target.exclusiveMaximum = bound.value;
+  } else {
+    target.max = bound.value;
+  }
+}
+
+function mergeTwoAllOf(a, b) {
+  const out = { ...a };
+  if (!out.type || out.type === 'any') out.type = b.type;
+  else if (b.type && b.type !== 'any') {
+    if (out.type === 'number' && b.type === 'integer') out.type = 'integer';
+    else if (out.type === 'integer' && b.type === 'number') out.type = 'integer';
+    else if (out.type !== b.type) out.type = b.type;
+  }
+  if (a.options && b.options) {
+    const inter = a.options.filter((v) => b.options.some((o) => Object.is(o, v)));
+    out.options = inter.length ? inter : b.options;
+  } else if (b.options) {
+    out.options = [...b.options];
+  }
+
+  const aLo = lowerBoundOf(a), bLo = lowerBoundOf(b);
+  if (aLo && bLo) {
+    const tighter = aLo.value > bLo.value ? aLo
+      : bLo.value > aLo.value ? bLo
+      : { value: aLo.value, strict: aLo.strict || bLo.strict };
+    writeLowerBound(out, tighter);
+  } else if (bLo) {
+    writeLowerBound(out, bLo, b.exclusiveMinimum === true);
+  }
+
+  const aHi = upperBoundOf(a), bHi = upperBoundOf(b);
+  if (aHi && bHi) {
+    const tighter = aHi.value < bHi.value ? aHi
+      : bHi.value < aHi.value ? bHi
+      : { value: aHi.value, strict: aHi.strict || bHi.strict };
+    writeUpperBound(out, tighter);
+  } else if (bHi) {
+    writeUpperBound(out, bHi, b.exclusiveMaximum === true);
+  }
+
+  if (b.multipleOf !== undefined) out.multipleOf = b.multipleOf;
+  if (b.step !== undefined) out.step = b.step;
+  if (b.integer) out.integer = true;
+  if (b.format) out.format = b.format;
+  if (b.pattern) out.pattern = b.pattern;
+  if (b.minLength !== undefined) out.minLength = a.minLength !== undefined ? Math.max(a.minLength, b.minLength) : b.minLength;
+  if (b.maxLength !== undefined) out.maxLength = a.maxLength !== undefined ? Math.min(a.maxLength, b.maxLength) : b.maxLength;
+  if (b.minItems !== undefined) out.minItems = a.minItems !== undefined ? Math.max(a.minItems, b.minItems) : b.minItems;
+  if (b.maxItems !== undefined) out.maxItems = a.maxItems !== undefined ? Math.min(a.maxItems, b.maxItems) : b.maxItems;
+  if (b.uniqueItems) out.uniqueItems = true;
+  if (b.items) out.items = a.items ? mergeTwoAllOf(a.items, b.items) : b.items;
+  if (b.properties) {
+    const props = { ...(a.properties || {}) };
+    for (const [k, v] of Object.entries(b.properties)) {
+      props[k] = props[k] ? mergeTwoAllOf(props[k], v) : v;
+      if (a.properties?.[k]?.required || v.required) props[k] = { ...props[k], required: true };
+    }
+    out.properties = props;
+  }
+  if (b.additionalProperties === false || a.additionalProperties === false) out.additionalProperties = false;
+  else if (b.additionalProperties && typeof b.additionalProperties === 'object') {
+    out.additionalProperties = a.additionalProperties && typeof a.additionalProperties === 'object'
+      ? mergeTwoAllOf(a.additionalProperties, b.additionalProperties)
+      : b.additionalProperties;
+  }
+  if (b.$ref && !out.$ref) out.$ref = b.$ref;
+  if (b.nullable) out.nullable = true;
+  if (b.title) out.title = b.title;
+  if (b.description) out.description = b.description;
+  if (b.default !== undefined) out.default = b.default;
+  if (b.required) out.required = true;
+  if (b.anyOf && !out.anyOf) out.anyOf = b.anyOf;
+  if (b.oneOf && !out.oneOf) out.oneOf = b.oneOf;
+  return out;
+}
+
+function isUnconstrainedLeaf(b, baseType) {
+  if (b.type !== baseType) return false;
+  return !b.options && !b.format && !b.pattern &&
+    b.min === undefined && b.max === undefined &&
+    b.exclusiveMinimum === undefined && b.exclusiveMaximum === undefined &&
+    b.multipleOf === undefined && b.step === undefined &&
+    b.minLength === undefined && b.maxLength === undefined &&
+    b.minItems === undefined && b.maxItems === undefined &&
+    !b.uniqueItems && !b.items && !b.properties &&
+    b.additionalProperties === undefined && !b.anyOf && !b.oneOf;
+}
+
+function mergeUnionBranches(branches, kind) {
+  if (branches.length === 1) return { ...branches[0] };
+
+  // All branches are discrete literal choices (const / enum): flatten into typed options.
+  if (branches.every((b) => Array.isArray(b.options) && b.options.length > 0)) {
+    const options = dedupeOptions(branches.flatMap((b) => b.options));
+    const types = new Set(branches.map((b) => b.type).filter(Boolean));
+    let type = 'any';
+    if (types.size === 1) type = [...types][0];
+    else if (types.size === 2 && types.has('integer') && types.has('number')) type = 'number';
+    else type = inferTypeFromValues(options);
+    const out = { type, options };
+    if (options.includes(null) || branches.some((b) => b.nullable)) out.nullable = true;
+    return out;
+  }
+
+  // Same-family base type (e.g. string:uri | plain string, or integer:0..100 | const -1):
+  // keep ONLY constraints guaranteed to hold across every branch so unions are never over-constrained.
+  const types = new Set(branches.map((b) => b.type || 'string'));
+  const allNumeric = [...types].every((t) => t === 'integer' || t === 'number');
+  if (types.size === 1 || allNumeric) {
+    const type = types.size === 1 ? [...types][0] : 'number';
+    const out = { type };
+    if (branches.some((b) => b.nullable)) out.nullable = true;
+    // If any branch is completely unconstrained for this base type (e.g. `uri-string | plain-string`),
+    // it subsumes every stricter branch of the same type.
+    if (branches.some((b) => isUnconstrainedLeaf(b, type))) return out;
+
+    if (branches.every((b) => b.format && b.format === branches[0].format)) out.format = branches[0].format;
+    if (branches.every((b) => b.pattern && b.pattern === branches[0].pattern)) out.pattern = branches[0].pattern;
+    if (branches.every((b) => b.multipleOf !== undefined && b.multipleOf === branches[0].multipleOf)) out.multipleOf = branches[0].multipleOf;
+    if (branches.every((b) => b.step !== undefined && b.step === branches[0].step)) out.step = branches[0].step;
+    if (branches.every((b) => b.uniqueItems === true)) out.uniqueItems = true;
+    if (branches.every((b) => b.minLength !== undefined)) out.minLength = Math.min(...branches.map((b) => b.minLength));
+    if (branches.every((b) => b.maxLength !== undefined)) out.maxLength = Math.max(...branches.map((b) => b.maxLength));
+    if (branches.every((b) => b.minItems !== undefined)) out.minItems = Math.min(...branches.map((b) => b.minItems));
+    if (branches.every((b) => b.maxItems !== undefined)) out.maxItems = Math.max(...branches.map((b) => b.maxItems));
+
+    const lowers = branches.map(lowerBoundOf);
+    if (lowers.every(Boolean)) {
+      const widest = lowers.reduce((acc, cur) => (cur.value < acc.value ? cur : cur.value > acc.value ? acc : { value: acc.value, strict: acc.strict && cur.strict }));
+      writeLowerBound(out, widest);
+    }
+    const uppers = branches.map(upperBoundOf);
+    if (uppers.every(Boolean)) {
+      const widest = uppers.reduce((acc, cur) => (cur.value > acc.value ? cur : cur.value < acc.value ? acc : { value: acc.value, strict: acc.strict && cur.strict }));
+      writeUpperBound(out, widest);
+    }
+    if (type === 'array' && branches.every((b) => b.items)) {
+      out.items = mergeUnionBranches(branches.map((b) => b.items), kind);
+    }
+    // Preserve exact branch constraints for disjoint same-type unions (e.g. integer 0..100 | const -1).
+    out[kind] = branches;
+    return out;
+  }
+
+  // Heterogeneous multi-type union (e.g. integer | const "auto", or string | array<string>):
+  // preserve normalized branch specs so Worker coercion/validation enforces exact membership
+  // without falsely rejecting valid non-first-branch values.
+  const out = { type: 'any', [kind]: branches };
+  if (branches.some((b) => b.nullable)) out.nullable = true;
+  return out;
+}
+
+function applyOuterMeta(spec, prop, { isConst = false } = {}) {
+  if (prop.nullable === true) spec.nullable = true;
+  if (typeof prop.title === 'string' && prop.title) spec.title = prop.title;
+  if (typeof prop.description === 'string' && prop.description) spec.description = String(prop.description).slice(0, 500);
+  if (prop.default !== undefined) {
+    if (isConst && !spec.nullable && !Object.is(prop.default, prop.const)) {
+      // Upstream declared a single constant value with a contradictory default; align default to const.
+      spec.default = prop.const;
+    } else if (prop.default === null && spec.options?.length && !spec.options.includes(null) && !spec.required) {
+      // Optional nullable enum whose OpenAPI default is null: omit default so enum selection stays valid.
+      delete spec.default;
+    } else {
+      spec.default = prop.default;
     }
   }
-  if (requiredFields.includes(name)) r.required = true;
-  if (prop.default !== undefined) r.default = prop.default;
-  if (prop.title) r.title = prop.title;
-  if (prop.description) r.description = prop.description;
-  return r;
+  return spec;
 }
-function extractMuapiSchema(pathItem, schemas) {
+
+function normalizeSchemaNode(prop, ctx, depth = 0, seenRefs = new Set(), fallbackType = 'string') {
+  if (!prop || typeof prop !== 'object') return { type: fallbackType };
+  if (depth > MAX_SCHEMA_DEPTH) return { type: prop.type ? mapType(prop.type) : fallbackType };
+
+  // 1. $ref resolution (including OpenAPI 3.1 sibling keywords alongside $ref).
+  if (typeof prop.$ref === 'string') {
+    const refName = shortRefName(prop.$ref);
+    const hasSiblings = CONSTRAINT_KEYS.some((k) => k in prop);
+    if (seenRefs.has(prop.$ref)) {
+      return applyOuterMeta({ type: 'object', $ref: refName }, prop);
+    }
+    const resolved = resolveRef(prop.$ref, ctx);
+    let spec;
+    if (resolved) {
+      const nextSeen = new Set(seenRefs);
+      nextSeen.add(prop.$ref);
+      spec = normalizeSchemaNode(resolved, ctx, depth + 1, nextSeen, fallbackType);
+      if (spec.type === 'object' && refName) spec.$ref = refName;
+    } else {
+      spec = { type: 'object', $ref: refName };
+    }
+    if (hasSiblings) {
+      const { $ref: _ignored, ...rest } = prop;
+      const siblingSpec = normalizeSchemaNode(rest, ctx, depth + 1, seenRefs, spec.type || fallbackType);
+      spec = mergeTwoAllOf(spec, siblingSpec);
+    }
+    return applyOuterMeta(spec, prop, { isConst: prop.const !== undefined });
+  }
+
+  // 2. allOf composition (common in Replicate Cog/Pydantic $ref enums and schema inheritance).
+  if (Array.isArray(prop.allOf) && prop.allOf.length) {
+    const parts = prop.allOf.map((sub) => normalizeSchemaNode(sub, ctx, depth + 1, seenRefs, fallbackType));
+    let merged = parts.reduce((acc, cur) => mergeTwoAllOf(acc, cur));
+    const { allOf: _ignored, ...rest } = prop;
+    if (CONSTRAINT_KEYS.some((k) => k in rest)) {
+      const siblingSpec = normalizeSchemaNode(rest, ctx, depth + 1, seenRefs, merged.type || fallbackType);
+      merged = mergeTwoAllOf(merged, siblingSpec);
+    }
+    return applyOuterMeta(merged, prop, { isConst: prop.const !== undefined });
+  }
+
+  // 3. anyOf / oneOf unions (nullable wrappers, same-type unions, literal unions, multi-type unions).
+  const unionKey = Array.isArray(prop.anyOf) && prop.anyOf.length ? 'anyOf'
+    : Array.isArray(prop.oneOf) && prop.oneOf.length ? 'oneOf'
+    : null;
+  if (unionKey) {
+    let nullable = prop.nullable === true;
+    const flatBranches = [];
+    const collect = (list) => {
+      for (const b of list) {
+        if (!b || typeof b !== 'object') continue;
+        if (isNullSchema(b)) { nullable = true; continue; }
+        if (Array.isArray(b[unionKey]) && !b.type && !b.$ref && !b.allOf) {
+          if (b.nullable === true) nullable = true;
+          collect(b[unionKey]);
+          continue;
+        }
+        flatBranches.push(b);
+      }
+    };
+    collect(prop[unionKey]);
+    let spec;
+    if (!flatBranches.length) {
+      spec = { type: 'any', options: [null], nullable: true };
+    } else {
+      const normalized = flatBranches.map((b) => normalizeSchemaNode(b, ctx, depth + 1, seenRefs, fallbackType));
+      spec = mergeUnionBranches(normalized, unionKey);
+      if (nullable) spec.nullable = true;
+    }
+    const { anyOf: _a, oneOf: _o, ...rest } = prop;
+    if (CONSTRAINT_KEYS.some((k) => k in rest)) {
+      const siblingSpec = normalizeSchemaNode(rest, ctx, depth + 1, seenRefs, spec.type || fallbackType);
+      spec = mergeTwoAllOf(spec, siblingSpec);
+    }
+    return applyOuterMeta(spec, prop, { isConst: prop.const !== undefined });
+  }
+
+  // 4. OpenAPI 3.1 / JSON Schema 2020-12 type arrays (e.g. type: ['integer', 'null']).
+  let explicitType = prop.type;
+  let nullable = prop.nullable === true;
+  if (Array.isArray(explicitType)) {
+    const nonNullTypes = explicitType.filter((t) => {
+      if (String(t).toLowerCase() === 'null') { nullable = true; return false; }
+      return true;
+    }).map(mapType);
+    if (!nonNullTypes.length) {
+      return applyOuterMeta({ type: 'any', options: [null], nullable: true }, prop);
+    }
+    if (nonNullTypes.length === 1) {
+      explicitType = nonNullTypes[0];
+    } else if (nonNullTypes.every((t) => t === 'integer' || t === 'number')) {
+      explicitType = 'number';
+    } else {
+      const { type: _t, ...rest } = prop;
+      const branches = nonNullTypes.map((t) => normalizeSchemaNode({ ...rest, type: t }, ctx, depth + 1, seenRefs, t));
+      const spec = mergeUnionBranches(branches, 'anyOf');
+      if (nullable) spec.nullable = true;
+      return applyOuterMeta(spec, prop, { isConst: prop.const !== undefined });
+    }
+  }
+
+  // 5. Leaf schema node: type, const/enum, numeric/string/array/object constraints.
+  let options;
+  if (prop.const !== undefined && isPrimitiveOption(prop.const)) {
+    options = [prop.const];
+    if (prop.const === null) nullable = true;
+  } else if (Array.isArray(prop.enum) && prop.enum.length) {
+    if (prop.enum.every(isPrimitiveOption)) {
+      options = dedupeOptions(prop.enum);
+      if (options.includes(null)) nullable = true;
+    }
+  }
+
+  let type;
+  if (explicitType) {
+    type = mapType(explicitType);
+  } else if (options && options.length) {
+    type = inferTypeFromValues(options);
+  } else if (prop.properties || prop.additionalProperties !== undefined) {
+    type = 'object';
+  } else if (prop.items || prop.minItems !== undefined || prop.maxItems !== undefined || prop.uniqueItems) {
+    type = 'array';
+  } else if (
+    prop.minimum !== undefined || prop.maximum !== undefined ||
+    prop.exclusiveMinimum !== undefined || prop.exclusiveMaximum !== undefined ||
+    prop.multipleOf !== undefined
+  ) {
+    type = 'number';
+  } else if (prop.minLength !== undefined || prop.maxLength !== undefined || prop.pattern || prop.format) {
+    type = 'string';
+  } else {
+    type = fallbackType;
+  }
+
+  const spec = { type };
+  if (options && options.length) spec.options = options;
+  if (nullable) spec.nullable = true;
+  if (typeof prop.format === 'string' && prop.format) spec.format = prop.format;
+
+  // Numeric constraints.
+  if (typeof prop.minimum === 'number' && Number.isFinite(prop.minimum)) spec.min = prop.minimum;
+  if (typeof prop.maximum === 'number' && Number.isFinite(prop.maximum)) spec.max = prop.maximum;
+  if (typeof prop.exclusiveMinimum === 'number' && Number.isFinite(prop.exclusiveMinimum)) {
+    spec.exclusiveMinimum = prop.exclusiveMinimum;
+  } else if (prop.exclusiveMinimum === true && spec.min !== undefined) {
+    spec.exclusiveMinimum = true;
+  }
+  if (typeof prop.exclusiveMaximum === 'number' && Number.isFinite(prop.exclusiveMaximum)) {
+    spec.exclusiveMaximum = prop.exclusiveMaximum;
+  } else if (prop.exclusiveMaximum === true && spec.max !== undefined) {
+    spec.exclusiveMaximum = true;
+  }
+  if (typeof prop.multipleOf === 'number' && Number.isFinite(prop.multipleOf) && prop.multipleOf > 0) {
+    spec.multipleOf = prop.multipleOf;
+  }
+  if (typeof prop.step === 'number' && Number.isFinite(prop.step) && prop.step > 0) {
+    spec.step = prop.step;
+  }
+
+  // String constraints.
+  if (typeof prop.minLength === 'number' && Number.isInteger(prop.minLength) && prop.minLength >= 0) spec.minLength = prop.minLength;
+  if (typeof prop.maxLength === 'number' && Number.isInteger(prop.maxLength) && prop.maxLength >= 0) spec.maxLength = prop.maxLength;
+  if (typeof prop.pattern === 'string' && prop.pattern) spec.pattern = prop.pattern;
+
+  // Array constraints.
+  if (typeof prop.minItems === 'number' && Number.isInteger(prop.minItems) && prop.minItems >= 0) spec.minItems = prop.minItems;
+  if (typeof prop.maxItems === 'number' && Number.isInteger(prop.maxItems) && prop.maxItems >= 0) spec.maxItems = prop.maxItems;
+  if (prop.uniqueItems === true) spec.uniqueItems = true;
+  if (prop.items && typeof prop.items === 'object' && !Array.isArray(prop.items)) {
+    spec.items = normalizeSchemaNode(prop.items, ctx, depth + 1, seenRefs, 'any');
+  }
+
+  // Object constraints.
+  const reqSet = new Set(Array.isArray(prop.required) ? prop.required.filter((k) => typeof k === 'string') : []);
+  if ((prop.properties && typeof prop.properties === 'object') || reqSet.size) {
+    const props = {};
+    for (const [k, child] of Object.entries(prop.properties || {})) {
+      const childSpec = normalizeSchemaNode(child, ctx, depth + 1, seenRefs, 'string');
+      if (reqSet.has(k)) childSpec.required = true;
+      props[k] = childSpec;
+    }
+    for (const k of reqSet) {
+      if (!Object.hasOwn(props, k)) props[k] = { type: 'any', required: true };
+    }
+    if (Object.keys(props).length) spec.properties = props;
+  }
+  if (prop.additionalProperties === false) {
+    spec.additionalProperties = false;
+  } else if (prop.additionalProperties && typeof prop.additionalProperties === 'object') {
+    spec.additionalProperties = normalizeSchemaNode(prop.additionalProperties, ctx, depth + 1, seenRefs, 'any');
+  }
+
+  return applyOuterMeta(spec, prop, { isConst: prop.const !== undefined });
+}
+
+/** Resolve top-level $ref / allOf on an object request schema and return merged properties + required. */
+function mergeRawProperty(prev, cur) {
+  if (!prev) return cur;
+  if (!cur) return prev;
+  return { allOf: [prev, cur] };
+}
+
+function flattenObjectSchema(node, ctx, depth = 0, seenRefs = new Set()) {
+  if (!node || typeof node !== 'object' || depth > MAX_SCHEMA_DEPTH) {
+    return { properties: {}, required: [], orderList: null };
+  }
+  const properties = {};
+  const required = new Set();
+  let orderList = Array.isArray(node['x-order-properties']) ? node['x-order-properties'] : null;
+  const absorb = (part) => {
+    for (const [k, v] of Object.entries(part.properties || {})) {
+      properties[k] = mergeRawProperty(properties[k], v);
+    }
+    for (const r of part.required || []) required.add(r);
+    if (!orderList && part.orderList) orderList = part.orderList;
+  };
+  if (typeof node.$ref === 'string' && !seenRefs.has(node.$ref)) {
+    const resolved = resolveRef(node.$ref, ctx);
+    if (resolved) {
+      const nextSeen = new Set(seenRefs);
+      nextSeen.add(node.$ref);
+      absorb(flattenObjectSchema(resolved, ctx, depth + 1, nextSeen));
+    }
+  }
+  if (Array.isArray(node.allOf)) {
+    for (const sub of node.allOf) {
+      absorb(flattenObjectSchema(sub, ctx, depth + 1, seenRefs));
+    }
+  }
+  if (node.properties && typeof node.properties === 'object') {
+    for (const [k, v] of Object.entries(node.properties)) {
+      properties[k] = mergeRawProperty(properties[k], v);
+    }
+  }
+  if (Array.isArray(node.required)) for (const r of node.required) if (typeof r === 'string') required.add(r);
+  return { properties, required: [...required], orderList };
+}
+
+function orderedEntries(properties, orderList) {
+  const entries = Object.entries(properties || {});
+  if (Array.isArray(orderList) && orderList.length) {
+    const rank = new Map(orderList.map((k, i) => [k, i]));
+    return entries.map((e, i) => [e, rank.has(e[0]) ? rank.get(e[0]) : orderList.length + i])
+      .sort((a, b) => a[1] - b[1])
+      .map((x) => x[0]);
+  }
+  const hasXOrder = entries.some(([, p]) => p && typeof p === 'object' && typeof p['x-order'] === 'number' && Number.isFinite(p['x-order']));
+  if (hasXOrder) {
+    return entries.map((e, i) => [e, typeof e[1]?.['x-order'] === 'number' && Number.isFinite(e[1]['x-order']) ? e[1]['x-order'] : Number.MAX_SAFE_INTEGER, i])
+      .sort((a, b) => a[1] - b[1] || a[2] - b[2])
+      .map((x) => x[0]);
+  }
+  return entries;
+}
+
+function extractObjectParams(schemaNode, ctx, { skip = [] } = {}) {
+  const { properties, required, orderList } = flattenObjectSchema(schemaNode, ctx);
+  const reqSet = new Set(required);
+  const skipSet = new Set(skip);
+  const params = {};
+  const defaults = {};
+  for (const [name, prop] of orderedEntries(properties, orderList)) {
+    if (skipSet.has(name)) continue;
+    const spec = normalizeSchemaNode(prop, ctx, 0, new Set(), 'string');
+    if (reqSet.has(name)) spec.required = true;
+    params[name] = spec;
+    if (spec.default !== undefined) defaults[name] = spec.default;
+  }
+  return { params, defaults };
+}
+
+/**
+ * Verified exact-model backfill for stale stored D1 rows created before
+ * Replicate `$ref`/`allOf` enum resolution existed.
+ *
+ * Source verified directly from live provider schema HTML:
+ *   https://replicate.com/d33pstatetech-stack/aznten-flux.1-dev-replicate/api/schema
+ *
+ * Note: `d33pstatetech-stack/aznten_replicate` is private (public 404), so it
+ * is intentionally NOT patched here and relies on authenticated `POST /api/sync`.
+ * Patches only fill missing `options` / `integer` on existing keys and never
+ * overwrite live-synced `options`.
+ */
+const VERIFIED_STORED_SCHEMA_PATCHES = {
+  'replicate:d33pstatetech-stack/aznten-flux.1-dev-replicate': {
+    model: { options: ['dev', 'schnell'] },
+    aspect_ratio: { options: ['1:1', '16:9', '21:9', '3:2', '2:3', '4:5', '5:4', '3:4', '4:3', '9:16', '9:21', 'custom'] },
+    output_format: { options: ['webp', 'jpg', 'png'] },
+    megapixels: { options: ['1', '0.25'] },
+    width: { type: 'integer' },
+    height: { type: 'integer' },
+    num_outputs: { type: 'integer' },
+    num_inference_steps: { type: 'integer' },
+    output_quality: { type: 'integer' },
+    seed: { type: 'integer' },
+  },
+};
+
+export function patchStoredModelSchema(provider, modelId, schema) {
+  if (!schema || typeof schema !== 'object') return schema;
+  const patch = VERIFIED_STORED_SCHEMA_PATCHES[`${provider}:${modelId}`];
+  if (!patch) return schema;
+  let changed = false;
+  const next = { ...schema };
+  for (const [name, fill] of Object.entries(patch)) {
+    const existing = next[name];
+    if (!existing || typeof existing !== 'object') continue;
+    let updated = existing;
+    if (fill.options && (!Array.isArray(existing.options) || !existing.options.length)) {
+      updated = { ...updated, options: [...fill.options] };
+    }
+    if (fill.type === 'integer' && existing.type === 'number' && !existing.integer) {
+      updated = { ...updated, type: 'integer' };
+    }
+    if (updated !== existing) {
+      next[name] = updated;
+      changed = true;
+    }
+  }
+  return changed ? next : schema;
+}
+
+// ─────────────────────────── MuAPI ───────────────────────────
+function extractMuapiSchema(pathItem, spec) {
   const post = pathItem && pathItem.post;
   if (!post || !post.requestBody) return null;
   const content = post.requestBody.content;
   if (!content || !content['application/json']) return null;
-  let s = content['application/json'].schema;
+  const s = content['application/json'].schema;
   if (!s) return null;
-  if (s.$ref) { const r = resolveRef(s.$ref, schemas); if (!r) return null; s = r; }
-  const requiredFields = s.required || [];
-  const params = {}; const defaults = {};
-  for (const [n, p] of Object.entries(s.properties || {})) {
-    if (n === 'webhook_url') continue;
-    const spec = extractProperty(n, p, schemas, requiredFields);
-    params[n] = spec;
-    if (spec.default !== undefined) defaults[n] = spec.default;
-  }
-  return { params, defaults };
+  const schemas = (spec && spec.components && spec.components.schemas) || {};
+  return extractObjectParams(s, { schemas, docs: [spec] }, { skip: ['webhook_url'] });
 }
 function buildOpenAPILookup(paths) {
   const lookup = {};
@@ -151,8 +706,7 @@ function buildOpenAPILookup(paths) {
   return lookup;
 }
 export function normalizeMuapiCatalog(catalog, spec) {
-  const schemas = (spec.components && spec.components.schemas) || {};
-  const paths = spec.paths || {};
+  const paths = (spec && spec.paths) || {};
   const lookup = buildOpenAPILookup(paths);
   const out = [];
   for (const m of catalog.models || []) {
@@ -166,7 +720,7 @@ export function normalizeMuapiCatalog(catalog, spec) {
       || (tagCategory !== 'Other' ? tagCategory : null)
       || ({ image: 'Image', video: 'Video', audio: 'Audio', text: 'Text', '3d': '3D' }[upstreamGroup]) || 'Other';
     const groupOf = inferGroupOf(category);
-    const schemaResult = pathItem ? extractMuapiSchema(pathItem, schemas) : null;
+    const schemaResult = pathItem ? extractMuapiSchema(pathItem, spec) : null;
     out.push({
       id: name, name,
       description: ((pathItem?.post?.description) || m.description || '').slice(0, 500),
@@ -206,19 +760,6 @@ function wsFamilyFor(id) {
   // whatever task segment (t2v/i2v/…) follows it.
   return parts[1] || null;
 }
-function wsNormalizeProp(p, required, name) {
-  const t = String(p.type || 'string').toLowerCase();
-  const r = { type: t === 'integer' ? 'number' : (t || 'string') };
-  if (Array.isArray(p.enum)) r.options = p.enum;
-  if (Array.isArray(required) && required.includes(name)) r.required = true;
-  if (p.default !== undefined) r.default = p.default;
-  if (p.title) r.title = p.title;
-  if (p.description) r.description = String(p.description).slice(0, 500);
-  if (p.format) r.format = p.format;
-  if (p.minimum !== undefined) r.min = p.minimum;
-  if (p.maximum !== undefined) r.max = p.maximum;
-  return r;
-}
 export function normalizeWavespeedCatalog(catalog) {
   const items = Array.isArray(catalog.data) ? catalog.data : [];
   const out = [];
@@ -227,16 +768,16 @@ export function normalizeWavespeedCatalog(catalog) {
     if (!id) continue;
     const category = wsCategoryFor(m.type, id);
     const groupOf = inferGroupOf(category);
-    const apiPath = (((m.api_schema || {}).api_schemas) || []).map((s) => s.api_path).find((p) => p && p.startsWith('/api/v3/')) || `/api/v3/${id}`;
-    const schemas = (((m.api_schema || {}).api_schemas) || []).filter((s) => s && s.request_schema && s.request_schema.properties);
-    const props = schemas[0]?.request_schema?.properties || {};
-    const required = schemas[0]?.request_schema?.required || [];
-    const params = {}; const defaults = {};
-    for (const [n, p] of Object.entries(props)) {
-      const spec = wsNormalizeProp(p, required, n);
-      params[n] = spec;
-      if (spec.default !== undefined) defaults[n] = spec.default;
-    }
+    const apiSchemas = (m.api_schema && Array.isArray(m.api_schema.api_schemas)) ? m.api_schema.api_schemas : [];
+    const apiPath = apiSchemas.map((s) => s && s.api_path).find((p) => p && p.startsWith('/api/v3/')) || `/api/v3/${id}`;
+    const hasRequestSchema = (s) => s && s.request_schema && (s.request_schema.properties || s.request_schema.allOf || s.request_schema.$ref);
+    const entry = apiSchemas.find((s) => s && s.api_path === apiPath && hasRequestSchema(s))
+      || apiSchemas.find(hasRequestSchema);
+    const reqSchema = entry?.request_schema || null;
+    const wsSchemas = reqSchema?.components?.schemas || m.api_schema?.components?.schemas || {};
+    const { params, defaults } = reqSchema
+      ? extractObjectParams(reqSchema, { schemas: wsSchemas, docs: [reqSchema, m.api_schema, m].filter(Boolean) })
+      : { params: {}, defaults: {} };
     out.push({
       id, name: m.name || id, description: String(m.description || '').slice(0, 500),
       category, family: wsFamilyFor(id), group_of: groupOf,
@@ -279,32 +820,22 @@ function groupFromReplicate(name, collections) {
   if (groups.size) return [...groups].sort()[0];
   return 'other';
 }
-/** Replicate's openapi_schema -> our {type, options, required, default} shape. */
+/** Replicate's openapi_schema -> normalized ParamSpec shape. */
 export function replicateInputSchema(latestVersion) {
-  const schema = latestVersion?.openapi_schema;
-  const components = schema?.components?.schemas || {};
-  const inputRef = schema?.components?.schemas?.Input;
-  const input = inputRef || (schema?.paths?.['/predictions']?.post?.requestBody?.content?.['application/json']?.schema?.properties?.input) || components.Input;
-  if (!input || !input.properties) return { params: {}, defaults: {} };
-  const required = input.required || [];
-  const params = {}; const defaults = {};
-  for (const [n, p] of Object.entries(input.properties)) {
-    const t = String(p.type || (p.anyOf ? (p.anyOf.find((x) => x.type && x.type !== 'null') || {}).type : '') || 'string').toLowerCase();
-    const spec = { type: t === 'integer' ? 'number' : t };
-    if (Array.isArray(p.enum)) spec.options = p.enum;
-    if (required.includes(n)) spec.required = true;
-    if (p.default !== undefined) spec.default = p.default;
-    if (p.title) spec.title = p.title;
-    if (p.description) spec.description = String(p.description).slice(0, 500);
-    const concrete = p.type ? p : p.anyOf?.find((choice) => choice.type === t) || p;
-    if (concrete.format) spec.format = concrete.format;
-    if (concrete.items?.type) spec.items = { type: mapType(concrete.items.type) };
-    if (p.minimum !== undefined) spec.min = p.minimum;
-    if (p.maximum !== undefined) spec.max = p.maximum;
-    params[n] = spec;
-    if (spec.default !== undefined) defaults[n] = spec.default;
+  const schema = latestVersion?.openapi_schema || latestVersion?._extras?.dereferenced_openapi_schema;
+  if (!schema || typeof schema !== 'object') return { params: {}, defaults: {} };
+  const components = schema.components?.schemas || {};
+  const ctx = { schemas: components, docs: [schema] };
+  let input = components.Input || null;
+  if (!input) {
+    const reqBodySchema = schema.paths?.['/predictions']?.post?.requestBody?.content?.['application/json']?.schema;
+    if (reqBodySchema) {
+      const flatReq = flattenObjectSchema(reqBodySchema, ctx);
+      if (flatReq.properties.input) input = flatReq.properties.input;
+    }
   }
-  return { params, defaults };
+  if (!input) return { params: {}, defaults: {} };
+  return extractObjectParams(input, ctx);
 }
 /** One Replicate model record (from /v1/models/{owner}/{name}) -> catalog row. */
 export function normalizeReplicateModel(m, collections = []) {

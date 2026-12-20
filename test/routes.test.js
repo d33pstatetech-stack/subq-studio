@@ -91,6 +91,107 @@ test('Replicate submit wraps the coerced body as {version, input}', async () => 
   } finally { restore(); }
 });
 
+test('POST /api/generate validates params against stored schema before calling any provider', async () => {
+  const env = openEnv({ MUAPI_API_KEY: 'm-key', REPLICATE_API_TOKEN: 'r-key', WAVESPEED_API_KEY: 'w-key' });
+  const strictSchema = {
+    prompt: { type: 'string', required: true, minLength: 3 },
+    model: { type: 'string', options: ['dev', 'schnell'] },
+    outputs: { type: 'integer', min: 1, max: 4, options: [1, 2, 4] },
+    image_url: { type: 'string', format: 'uri' },
+    lora_list: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          path: { type: 'string', required: true },
+          scale: { type: 'number', min: 0, max: 4, required: true },
+        },
+      },
+    },
+  };
+  await seedModel(env, { provider: 'muapi', id: 'strict-m', endpoint: '/api/v1/strict' }, strictSchema);
+  await seedModel(env, { provider: 'replicate', id: 'owner/strict-r', endpoint: '' }, strictSchema);
+  await seedModel(env, { provider: 'wavespeed', id: 'ws/strict-w', endpoint: '/api/v3/ws/strict-w' }, strictSchema);
+
+  let upstreamCalls = 0;
+  const restore = withFetch(async () => {
+    upstreamCalls++;
+    return Response.json({ request_id: 'ok-1', id: 'ok-1', data: { id: 'ok-1', status: 'processing' }, status: 'processing' });
+  });
+  try {
+    for (const [provider, modelId] of [['muapi', 'strict-m'], ['replicate', 'owner/strict-r'], ['wavespeed', 'ws/strict-w']]) {
+      const bad = await call(env, '/api/generate', postJson({
+        provider,
+        modelId,
+        prompt: 'hi',
+        params: {
+          model: 'invalid-variant',
+          outputs: '3',
+          image_url: 'not-a-url',
+          lora_list: [{ path: 'owner/repo', scale: 9 }],
+        },
+      }));
+      assert.equal(bad.status, 400, `${provider} should return 400`);
+      const errBody = await bad.json();
+      assert.equal(errBody.error, 'Invalid parameters');
+      assert.ok(errBody.message.includes('model:'));
+      assert.ok(errBody.errors.prompt);
+      assert.ok(errBody.errors.model);
+      assert.ok(errBody.errors.outputs);
+      assert.ok(errBody.errors.image_url);
+      assert.ok(errBody.errors.lora_list);
+    }
+    assert.equal(upstreamCalls, 0, 'invalid requests must never hit upstream providers');
+
+    // Valid coerced request succeeds and reaches upstream.
+    const good = await call(env, '/api/generate', postJson({
+      provider: 'muapi',
+      modelId: 'strict-m',
+      prompt: 'a cinematic cat',
+      params: { model: 'schnell', outputs: '4', image_url: 'https://cdn.example.com/cat.png', lora_list: 'owner/repo' },
+    }));
+    assert.equal(good.status, 200);
+    assert.equal(upstreamCalls, 1);
+  } finally { restore(); }
+});
+
+test('stale stored D1 schema for aznten-flux.1-dev-replicate is patched on read and enforced before submit', async () => {
+  const env = openEnv({ REPLICATE_API_TOKEN: 'r8_test' });
+  const modelId = 'd33pstatetech-stack/aznten-flux.1-dev-replicate';
+  const staleSchema = {
+    prompt: { type: 'string', required: true },
+    model: { type: 'string', default: 'dev' },
+    aspect_ratio: { type: 'string', default: '1:1' },
+    num_outputs: { type: 'number', min: 1, max: 4, default: 1 },
+  };
+  await seedModel(env, { provider: 'replicate', id: modelId, endpoint: '' }, staleSchema, { model: 'dev', num_outputs: 1 });
+
+  const detailRes = await call(env, `/api/models/replicate/${encodeURIComponent(modelId)}`);
+  assert.equal(detailRes.status, 200);
+  const detail = await detailRes.json();
+  assert.deepEqual(detail.paramSchema.params.model.options, ['dev', 'schnell']);
+  assert.equal(detail.paramSchema.params.num_outputs.type, 'integer');
+
+  let called = false;
+  const restore = withFetch(async () => {
+    called = true;
+    return Response.json({ id: 'pred-1', status: 'starting' });
+  });
+  try {
+    const bad = await call(env, '/api/generate', postJson({
+      provider: 'replicate',
+      modelId,
+      prompt: 'aznten portrait',
+      params: { model: 'invalid', num_outputs: 1.5 },
+    }));
+    assert.equal(bad.status, 400);
+    const body = await bad.json();
+    assert.ok(body.errors.model);
+    assert.ok(body.errors.num_outputs);
+    assert.equal(called, false);
+  } finally { restore(); }
+});
+
 test('terminal polls archive partial outputs and later recover the missing slot without losing the good copy', async () => {
   const env = openEnv({ MUAPI_API_KEY: 'fixture' });
   await seedModel(env, { provider: 'muapi', id: 'test' });
@@ -385,7 +486,7 @@ test('Replicate sync harvests full model records from collections without per-mo
     assert.equal(rows[0].id, 'owner/m1');
     assert.equal(rows[0].version_id, 'v1');
     assert.equal(rows[0].schema.prompt.required, true);
-    assert.equal(rows[0].schema.steps.type, 'number');
+    assert.equal(rows[0].schema.steps.type, 'integer');
   } finally { restore(); }
 });
 

@@ -12,7 +12,7 @@
  */
 import { json, intParam, readJson, bg, safeDecode } from '../lib/http.js';
 import { getProvider, PROVIDER_IDS } from '../lib/providers.js';
-import { syncProvider, readCatalogMeta } from '../lib/catalog.js';
+import { syncProvider, readCatalogMeta, patchStoredModelSchema } from '../lib/catalog.js';
 import { mediaInputParams } from '../lib/params.js';
 
 // Names that mean "post-process an existing asset" rather than "generate".
@@ -83,7 +83,12 @@ export async function handleCatalog(request, env, path, url, ctx) {
         const p = await env.DB.prepare('SELECT schema_json, defaults_json FROM model_params WHERE provider = ? AND model_id = ?').bind(provider, id).first();
         let paramSchema = { params: {}, defaults: {} };
         if (p) {
-          try { paramSchema = { params: JSON.parse(p.schema_json || '{}'), defaults: JSON.parse(p.defaults_json || '{}') }; } catch { /* keep empty */ }
+          try {
+            paramSchema = {
+              params: patchStoredModelSchema(provider, id, JSON.parse(p.schema_json || '{}')),
+              defaults: JSON.parse(p.defaults_json || '{}'),
+            };
+          } catch { /* keep empty */ }
         }
         return json({ model, paramSchema });
       } catch (e) {

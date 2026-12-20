@@ -28,9 +28,11 @@ export interface Model {
   version_id?: string | null
 }
 
+export type ParamOption = string | number | boolean | null
+
 export interface ParamSpec {
   type: string
-  options?: string[]
+  options?: ParamOption[]
   required?: boolean
   default?: unknown
   title?: string
@@ -39,8 +41,20 @@ export interface ParamSpec {
   min?: number
   max?: number
   step?: number
+  integer?: boolean
+  multipleOf?: number
+  exclusiveMinimum?: number | boolean
+  exclusiveMaximum?: number | boolean
+  minLength?: number
+  maxLength?: number
+  minItems?: number
+  maxItems?: number
+  uniqueItems?: boolean
+  pattern?: string
   nullable?: boolean
-  items?: { type?: string; $ref?: string }
+  items?: Partial<ParamSpec>
+  properties?: Record<string, Partial<ParamSpec>>
+  additionalProperties?: boolean | Partial<ParamSpec>
   $ref?: string
 }
 

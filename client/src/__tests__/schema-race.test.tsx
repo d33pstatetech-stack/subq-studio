@@ -48,7 +48,7 @@ afterEach(() => {
 })
 
 async function pickModel(model: Model) {
-  const options = container.querySelectorAll<HTMLButtonElement>('[aria-label="Models"][role="listbox"] [role="option"]')
+  const options = container.querySelectorAll<HTMLButtonElement>('[aria-label="Models"][role="group"] button[aria-pressed]')
   const option = [...options].find((button) => button.textContent?.includes(model.name))
   expect(option, `catalog option for ${model.name}`).toBeDefined()
   await act(async () => { option!.click() })

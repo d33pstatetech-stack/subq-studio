@@ -14,6 +14,8 @@
  */
 import { json, readJson, bg, updateRun, safeDecode } from '../lib/http.js';
 import { getProvider } from '../lib/providers.js';
+import { patchStoredModelSchema } from '../lib/catalog.js';
+import { validateParams } from '../lib/params.js';
 import { isTerminal, normalizeRunStatus } from '../lib/status.js';
 import { insertRunWithCost, numericUsd, resolveRunCost } from '../lib/history.js';
 import { archiveOutputs, storedRun, storedList, recordTerminalRun } from '../lib/run-archive.js';
@@ -48,7 +50,7 @@ async function modelRow(env, provider, modelId) {
 async function schemaRow(env, provider, modelId) {
   try {
     const p = await env.DB.prepare('SELECT schema_json FROM model_params WHERE provider = ? AND model_id = ?').bind(provider, modelId).first();
-    return p && p.schema_json ? JSON.parse(p.schema_json) : null;
+    return p && p.schema_json ? patchStoredModelSchema(provider, modelId, JSON.parse(p.schema_json)) : null;
   } catch { return null; }
 }
 
@@ -61,14 +63,30 @@ export async function handleGeneration(request, env, path, url, ctx) {
     if (!provider) return json({ error: 'provider must be muapi, replicate or wavespeed' }, 400);
     const modelId = String(body.modelId || '').trim();
     if (!modelId) return json({ error: 'modelId is required' }, 400);
+    if (body.params !== undefined && body.params !== null && (typeof body.params !== 'object' || Array.isArray(body.params))) {
+      return json({ error: 'params must be an object' }, 400);
+    }
+    if (body.prompt !== undefined && body.prompt !== null && typeof body.prompt !== 'string') {
+      return json({ error: 'prompt must be a string' }, 400);
+    }
     if (!provider.apiKey(env)) return json({ error: `${provider.secretName} not configured` }, 500);
     const model = await modelRow(env, provider.id, modelId);
     if (!model) return json({ error: 'Model not found in catalog' }, 404);
     const schema = await schemaRow(env, provider.id, modelId);
 
-    // The adapter owns coercion and wire shape; the route applies the same
-    // HF proxy policy to both the wire payload and the logical history input.
+    // The adapter owns coercion and wire shape; validate against the stored
+    // model schema before rewriting HF URLs or calling the provider.
     const built = provider.buildPayload(model, { params: body.params, prompt: body.prompt }, schema);
+    if (schema && Object.keys(schema).length) {
+      const errors = validateParams(built.input, schema);
+      if (Object.keys(errors).length) {
+        return json({
+          error: 'Invalid parameters',
+          message: Object.entries(errors).map(([k, v]) => `${k}: ${v}`).join('; '),
+          errors,
+        }, 400);
+      }
+    }
     const payload = rewriteHfUrls(built.payload, env, request);
     const inputForHistory = built.input === built.payload ? payload : rewriteHfUrls(built.input, env, request);
 

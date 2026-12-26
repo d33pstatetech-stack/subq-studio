@@ -2,8 +2,9 @@ import { getProvider } from './providers.js';
 import { TERMINAL } from './status.js';
 import { recordTerminalRun } from './run-archive.js';
 
-// Claim a small batch atomically. Set a lease before hitting any provider;
-// duplicate cron invocations or a crashed invocation can safely retry later.
+// Claim a small batch atomically. The claim is the only write a sweep spends
+// per run: it also sets the next check (frequent for a fresh job, slower for
+// a long one), so a job that is still running costs one row per sweep.
 const DUE = `SELECT id FROM runs
   WHERE source_app = 'studio' AND external_job_id <> ''
     AND status IN ('submitted', 'queued', 'processing', 'completed')
@@ -18,10 +19,14 @@ const DUE = `SELECT id FROM runs
     ))
   ORDER BY coalesce(next_archive_check_at, created_at), id LIMIT 3`;
 
+const CLAIM = `UPDATE runs SET next_archive_check_at = CASE
+    WHEN created_at >= datetime('now', '-15 minutes') THEN datetime('now', '+1 minute')
+    ELSE datetime('now', '+5 minutes') END
+  WHERE id IN (${DUE}) RETURNING id, provider, external_job_id, status`;
+
 export async function reconcileRuns(env) {
   if (!env.DB || !env.MEDIA) return;
-  const { results } = await env.DB.prepare(`UPDATE runs SET next_archive_check_at = datetime('now', '+5 minutes')
-    WHERE id IN (${DUE}) RETURNING id, provider, external_job_id, status`).all();
+  const { results } = await env.DB.prepare(CLAIM).all();
 
   // Process serially to avoid buffering several multipart uploads at once.
   for (const run of results) {
@@ -36,9 +41,5 @@ export async function reconcileRuns(env) {
     } catch (err) {
       console.warn('scheduled job check failed', { provider: provider.id, job: run.external_job_id, error: err?.name || 'Error' });
     }
-    // More frequent checks for fresh jobs, reduced traffic for long-running jobs.
-    await env.DB.prepare(`UPDATE runs SET next_archive_check_at = CASE
-      WHEN created_at >= datetime('now', '-15 minutes') THEN datetime('now', '+1 minute')
-      ELSE datetime('now', '+5 minutes') END WHERE id = ?`).bind(run.id).run();
   }
 }

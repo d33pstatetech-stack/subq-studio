@@ -56,7 +56,7 @@ export function useHotkey(combo: { key: string; meta?: boolean }, fn: () => void
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const metaOk = combo.meta ? (e.metaKey || e.ctrlKey) : !e.metaKey && !e.ctrlKey
-      if (metaOk && !e.altKey && e.key.toLowerCase() === combo.key.toLowerCase()) {
+      if (metaOk && !e.altKey && String(e.key || '').toLowerCase() === combo.key.toLowerCase()) {
         e.preventDefault()
         ref.current()
       }

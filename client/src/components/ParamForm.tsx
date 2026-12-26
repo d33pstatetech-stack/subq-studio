@@ -1,6 +1,6 @@
 import { useEffect, useId, useRef, useState } from 'react'
-import type { ParamOption, ParamSchema, ParamSpec, ProviderId } from '../lib/types'
-import { isR2Ref, r2Ref, r2RefKey, storageFileUrl, storageList, storageUpload } from '../lib/api'
+import type { ParamOption, ParamSchema, ParamSpec } from '../lib/types'
+import { MAX_UPLOAD_BYTES, UPLOAD_LIMIT_MESSAGE, isR2Ref, r2Ref, r2RefKey, storageFileUrl, storageList, storageUpload } from '../lib/api'
 import { getParamType, isLoraParam, mediaParamKind, numericInputStep, optionIndex, sliderBounds } from '../lib/params'
 import { Badge, Button, Field, IconButton, Input, Modal, Select, Spinner, Textarea, Toggle } from '../ui/primitives'
 import Icon from '../ui/Icon'
@@ -9,7 +9,7 @@ import { isDataUri, mediaKind, shortAssetName } from '../lib/format'
 
 const LORA_FIELD = isLoraParam
 
-const optionLabel = (value: ParamOption) => value === null ? 'Null' : value === '' ? 'Empty string' : String(value)
+const optionLabel = (value: ParamOption): string => (value === null ? 'Null' : typeof value === 'string' && value === '' ? 'Empty string' : String(value))
 
 function optionTokens(options: ParamOption[]) {
   const values = options.map(String)
@@ -64,11 +64,12 @@ function MediaInput({ value, onChange, multiple, label, maxItems, accept }: {
   async function upload(files: FileList | null) {
     const f = files?.[0]
     if (!f) return
+    if (f.size > MAX_UPLOAD_BYTES) { setError(UPLOAD_LIMIT_MESSAGE); if (fileRef.current) fileRef.current.value = ''; return }
     setBusy(true); setError(null)
     try {
       const key = `uploads/${new Date().toISOString().slice(0, 10)}/${Date.now()}-${f.name.replace(/[^a-z0-9._-]+/gi, '-').slice(0, 80)}`
-      await storageUpload(key, f)
-      commit(multiple ? [...refs, { kind: 'r2', key }] : [{ kind: 'r2', key }])
+      const saved = await storageUpload(key, f)
+      commit(multiple ? [...refs, { kind: 'r2', key: saved.key }] : [{ kind: 'r2', key: saved.key }])
     } catch (e) {
       setError((e as Error).message)
     } finally {
@@ -176,7 +177,7 @@ function StoragePicker({ open, onClose, onPick, label }: { open: boolean; onClos
           {crumbs.map((c, i) => (
             <span key={i} className="flex items-center gap-1">
               <Icon name="chevronRight" size={12} className="text-t3" />
-              <button type="button" className="max-w-40 truncate rounded px-1.5 py-1 text-t2 hover:bg-s2 hover:text-t1"
+              <button type="button" className="max-w-40 truncate rounded px-1.5 py-1 text-t2 hover:bg-s2 hover:text-t1" title={c}
                 onClick={() => setPrefix(crumbs.slice(0, i + 1).join('/') + '/')}>{c}</button>
             </span>
           ))}
@@ -185,14 +186,14 @@ function StoragePicker({ open, onClose, onPick, label }: { open: boolean; onClos
         {loading ? <div className="grid place-items-center py-10"><Spinner /></div> : (
           <div className="max-h-80 overflow-y-auto rounded-xl border border-line">
             {folders.map((f) => (
-              <button key={f} type="button" className="flex w-full items-center gap-2 px-3 py-2 text-left text-fine text-t2 hover:bg-s2" onClick={() => setPrefix(f)}>
+              <button key={f} type="button" className="flex w-full items-center gap-2 px-3 py-2 text-left text-fine text-t2 hover:bg-s2" title={f} onClick={() => setPrefix(f)}>
                 <Icon name="folder" size={14} className="text-warn" /> {f.slice(prefix.length)}
               </button>
             ))}
             {objects.map((o) => {
               const kind = mediaKind(o.key)
               return (
-                <button key={o.key} type="button" onClick={() => onPick(o.key)}
+                <button key={o.key} type="button" onClick={() => onPick(o.key)} title={o.key}
                   className="flex w-full items-center gap-2.5 px-3 py-2 text-left hover:bg-s2">
                   {kind === 'image'
                     ? <img src={storageFileUrl(o.key)} alt="" loading="lazy" className="size-8 shrink-0 rounded border border-line object-cover" />
@@ -217,7 +218,6 @@ export default function ParamForm({ schema, params, onChange, showPrompt, errors
   schema: ParamSchema
   params: Record<string, unknown>
   onChange: (name: string, value: unknown) => void
-  provider: ProviderId
   /** Render the model's own `prompt` parameter (the composer owns it otherwise). */
   showPrompt?: boolean
   /** Inline messages per parameter name; rendered by Field with aria-invalid. */
@@ -273,13 +273,21 @@ export default function ParamForm({ schema, params, onChange, showPrompt, errors
         const options = spec.options ?? []
         const index = optionIndex(options, value)
         const tokens = optionTokens(options)
+        const chosen = index >= 0 ? optionLabel(options[index]) : ''
+        // A native select clips a long value and its hover help is not reachable
+        // by keyboard, so a long choice (a model or variant name) is also
+        // written out in full underneath.
+        const longest = options.reduce<number>((n, o) => Math.max(n, optionLabel(o).length), 0)
         return (
-          <Field key={name} label={label} required={spec.required} error={error} description={spec.description}>
-            <Select value={tokens[index] ?? ''} onChange={(e) => onChange(name, options[tokens.indexOf(e.target.value)])}>
-              {!spec.required || index < 0 ? <option value="" disabled={spec.required}>{spec.required ? 'Choose an option' : 'Use model default'}</option> : null}
-              {options.map((o, i) => <option key={tokens[i]} value={tokens[i]}>{optionLabel(o)}</option>)}
-            </Select>
-          </Field>
+          <div key={name} className="flex flex-col gap-1.5">
+            <Field label={label} required={spec.required} error={error} description={spec.description}>
+              <Select value={tokens[index] ?? ''} title={chosen || undefined} onChange={(e) => onChange(name, options[tokens.indexOf(e.target.value)])}>
+                {!spec.required || index < 0 ? <option value="" disabled={spec.required}>{spec.required ? 'Choose an option' : 'Use model default'}</option> : null}
+                {options.map((o, i) => <option key={tokens[i]} value={tokens[i]}>{optionLabel(o)}</option>)}
+              </Select>
+            </Field>
+            {longest > 28 && chosen ? <p aria-hidden="true" className="text-micro break-all text-t3">{chosen}</p> : null}
+          </div>
         )
       }
       case 'select_array': {

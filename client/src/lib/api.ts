@@ -8,6 +8,16 @@ import type {
 } from './types'
 import { parseJson, storageKeyFromUrl } from './format'
 
+/** A non-2xx answer. `status` lets callers tell a rate limit from a failure. */
+export class ApiError extends Error {
+  status: number
+  constructor(message: string, status: number) {
+    super(message)
+    this.name = 'ApiError'
+    this.status = status
+  }
+}
+
 async function call<T>(path: string, init: RequestInit = {}): Promise<T> {
   const res = await fetch(path, {
     ...init,
@@ -18,9 +28,18 @@ async function call<T>(path: string, init: RequestInit = {}): Promise<T> {
   try { data = text ? JSON.parse(text) : {} } catch { data = { _raw: text } }
   if (!res.ok) {
     const msg = errText(data.message) || errText(data.error) || errText(data.detail) || `Request failed (${res.status})`
-    throw new Error(msg)
+    throw new ApiError(msg, res.status)
   }
   return data as T
+}
+
+/** Copy text, reporting whether the clipboard accepted it (it can be denied). */
+export async function copyToClipboard(text: string): Promise<boolean> {
+  try {
+    if (!navigator.clipboard?.writeText) return false
+    await navigator.clipboard.writeText(text)
+    return true
+  } catch { return false }
 }
 
 export function errText(v: any): string {
@@ -281,8 +300,11 @@ export const renameCustomLora = (id: number, name: string) => patch<{ ok: boolea
 export const deleteCustomLora = (id: number) => del<{ ok: boolean }>(`/api/loras/custom/${id}`)
 
 /* ── storage ── */
-export const storageList = (q: Record<string, string> = {}) =>
-  get<StorageListing>('/api/storage/list?' + new URLSearchParams(q))
+/** The Worker's upload ceiling; a bigger file is refused before any bytes are sent. */
+export const MAX_UPLOAD_BYTES = 100 * 1024 * 1024
+export const UPLOAD_LIMIT_MESSAGE = 'Files over 100 MB cannot be uploaded through the studio. Compress or split the file first.'
+export const storageList = (q: Record<string, string> = {}, signal?: AbortSignal) =>
+  call<StorageListing>('/api/storage/list?' + new URLSearchParams(q), { signal })
 export const storageUsage = () => get<{ objects: number; bytes: number; freeTierBytes: number; updatedAt: string }>('/api/storage/usage')
 export const storageResolve = (key: string, provider: ProviderId) => post<{ url: string; via: string; expiresIn?: number }>('/api/storage/resolve', { key, provider })
 export const storageDelete = (key: string) => del<{ ok: boolean }>('/api/storage/object?key=' + encodeURIComponent(key))

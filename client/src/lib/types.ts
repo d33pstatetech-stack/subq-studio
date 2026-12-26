@@ -56,6 +56,9 @@ export interface ParamSpec {
   properties?: Record<string, Partial<ParamSpec>>
   additionalProperties?: boolean | Partial<ParamSpec>
   $ref?: string
+  /** Union branches the catalog kept exact (normalized from anyOf / oneOf). */
+  anyOf?: Partial<ParamSpec>[]
+  oneOf?: Partial<ParamSpec>[]
 }
 
 export interface ParamSchema {
@@ -134,6 +137,7 @@ export interface Lora {
   file?: string
   file_url?: string
   base_model?: string
+  base_family?: string
   pipeline?: string
   triggers?: string[]
   instance_prompt?: string
@@ -144,6 +148,10 @@ export interface Lora {
   note?: string
   group_name?: string
   suggested_target?: string
+  /** The catalog model this adapter is meant for, per provider (library rows). */
+  muapi_model?: string
+  replicate_model?: string
+  wavespeed_model?: string
 }
 
 export interface ResolveResult {
@@ -170,6 +178,12 @@ export interface LlmProvider {
   baseUrl: string
   model: string
   apiKey: string
+  /**
+   * Client-only: the row's position in the stored chain, sent with an
+   * unchanged (`***`) key so a reorder or a delete can never move a key to
+   * another provider.
+   */
+  apiKeyFrom?: number
 }
 
 export interface LlmConfig {
@@ -202,7 +216,8 @@ export interface Balance {
 export interface Overview {
   providers: { id: ProviderId; label: string; configured: boolean }[]
   storage: { r2: boolean }
-  stats: { runs?: number; archived?: number; enhancements?: number; loras?: number }
+  /** The same aggregates as /api/history/stats, so the shell needs one call. */
+  stats: RunStats
   links: { id: string; title: string; url: string; kind: string }[]
 }
 
@@ -274,4 +289,9 @@ export interface QueueItem {
   finalUrl: string | null
   error: string | null
   createdAt: number
+  /**
+   * Loaded from storage as "was running": another tab may still be driving
+   * the job. Display only — the cross-tab lock decides who runs it.
+   */
+  remote?: boolean
 }

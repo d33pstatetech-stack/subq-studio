@@ -7,10 +7,6 @@ import { mediaKind, stableStringify } from './format'
 
 export type ParamType = 'image' | 'image_array' | 'select' | 'select_array' | 'range' | 'number' | 'boolean' | 'json' | 'string'
 
-/** The one media classifier lives in format.ts; this is its historical name. */
-export const mediaKindOf = mediaKind
-export type { MediaKind } from './format'
-
 /* ───────────────────────── media inputs ───────────────────────── */
 
 const MEDIA_NAME = /image|mask|video|audio|media|file/
@@ -105,6 +101,14 @@ export function getParamType(name: string, spec: ParamSpec = {} as ParamSpec): P
   }
   if (spec.type === 'boolean') return 'boolean'
   if (spec.type === 'object' || spec.type === 'array') return 'json'
+  const branches = spec.anyOf?.length ? spec.anyOf : spec.oneOf?.length ? spec.oneOf : null
+  if (branches) {
+    // A union that can hold a list or an object has to be edited as JSON;
+    // one that is only scalars is a plain field.
+    const types = branches.map((b) => String(b?.type || '').toLowerCase())
+    if (types.some((t) => t === 'array' || t === 'object' || t === 'any' || !t)) return 'json'
+    if (types.every((t) => t === 'number' || t === 'integer')) return 'number'
+  }
   return 'string'
 }
 
@@ -135,6 +139,18 @@ export function optionIndex(options: ParamOption[], value: unknown): number {
 }
 
 function parsedValue(value: unknown, spec: Partial<ParamSpec>): unknown {
+  const unionKey = spec.anyOf?.length ? 'anyOf' : spec.oneOf?.length ? 'oneOf' : null
+  if (unionKey) {
+    const branches = spec[unionKey]!
+    // Keep a value that already fits a branch; otherwise use the first branch
+    // it can be read as. Mirrors the Worker's coerceValue.
+    for (const branch of branches) if (valueError(value, branch) === null) return value
+    for (const branch of branches) {
+      const candidate = parsedValue(value, branch)
+      if (valueError(candidate, branch) === null) return candidate
+    }
+    return value
+  }
   if (spec.options?.length) {
     const index = optionIndex(spec.options, value)
     if (index >= 0) return spec.options[index]
@@ -180,6 +196,21 @@ function uriError(value: string, media: boolean) {
 
 function valueError(value: unknown, spec: Partial<ParamSpec>, media = false): string | null {
   if (absent(value, spec)) return spec.required ? 'This parameter is required.' : null
+  // Union branches the catalog kept (anyOf / oneOf): the value must fit them
+  // exactly, the same way the Worker re-checks it before submitting.
+  const unionKey = spec.anyOf?.length ? 'anyOf' : spec.oneOf?.length ? 'oneOf' : null
+  if (unionKey) {
+    const branchErrors = spec[unionKey]!.map((branch) => valueError(value, branch, media))
+    const passCount = branchErrors.filter((error) => error === null).length
+    if (unionKey === 'anyOf' && passCount === 0) {
+      return branchErrors[0] || 'Value does not match any allowed schema.'
+    }
+    if (unionKey === 'oneOf' && passCount !== 1) {
+      return passCount === 0
+        ? (branchErrors[0] || 'Value does not match any allowed schema.')
+        : 'Value matches multiple mutually exclusive schemas.'
+    }
+  }
   if (spec.options?.length && optionIndex(spec.options, value) === -1) return 'Choose one of the available options.'
   if (value === null && (spec.nullable || spec.options?.includes(null))) return null
   const typed = parsedValue(value, spec)

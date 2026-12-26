@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react'
 import type { Prediction, ProviderId, SubmitResult } from '../lib/types'
-import { assetUrl } from '../lib/api'
+import { assetUrl, copyToClipboard } from '../lib/api'
 import { Badge, Button, EmptyState, IconButton, Progress, Spinner, Stars, useToast } from '../ui/primitives'
 import Icon from '../ui/Icon'
 import { cn } from '../ui/primitives'
@@ -119,6 +119,14 @@ export default function ResultsPane({ run, provider, onSave, onCancel, onResume,
 
       {busy ? <Progress value={pct} label="Generation progress" /> : null}
 
+      {/* A poll that is still "processing" can carry a provider problem (rate
+          limit, auth). Show it instead of letting a spinner hide it for minutes. */}
+      {busy && run.prediction?.error ? (
+        <div role="status" className="rounded-xl border border-warn/30 bg-warn/10 px-3 py-2 text-micro text-warn">
+          The provider is not answering normally: {run.prediction.error}
+        </div>
+      ) : null}
+
       {run.phase === 'error' && run.error ? (
         <div role="alert" className="rounded-xl border border-crit/30 bg-crit/10 px-3 py-2.5 text-micro text-crit">{run.error}</div>
       ) : null}
@@ -158,7 +166,10 @@ export default function ResultsPane({ run, provider, onSave, onCancel, onResume,
               </Button>
             ) : null}
             <IconButton icon="external" label="Open in new tab" onClick={() => active && window.open(active, '_blank', 'noopener')} />
-            <IconButton icon="copy" label="Copy URL" onClick={() => { if (active) { navigator.clipboard?.writeText(active); toast('URL copied') } }} />
+            <IconButton icon="copy" label="Copy URL" onClick={() => {
+              if (!active) return
+              void copyToClipboard(active).then((copied) => toast(copied ? 'URL copied' : 'Could not copy', copied ? 'success' : 'error', copied ? undefined : 'The clipboard is unavailable in this context.'))
+            }} />
             {onRate ? (
               <div className="ml-auto flex items-center gap-1.5">
                 <Stars value={rating ?? null} onChange={onRate} label="Rate this run" />
@@ -183,9 +194,9 @@ export default function ResultsPane({ run, provider, onSave, onCancel, onResume,
       {run.submitted?.endpoint ? (
         <details className="rounded-xl border border-line bg-s1 px-3 py-2">
           <summary className="cursor-pointer text-micro font-semibold text-t3">Request details</summary>
-          <dl className="mt-2 grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 font-mono text-micro">
-            <dt className="text-t3">endpoint</dt><dd className="truncate text-t2">{run.submitted.endpoint}</dd>
-            <dt className="text-t3">model</dt><dd className="truncate text-t2">{run.submitted.model}</dd>
+          <dl className="mt-2 grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1 font-mono text-micro">
+            <dt className="text-t3">endpoint</dt><dd className="break-all text-t2">{run.submitted.endpoint}</dd>
+            <dt className="text-t3">model</dt><dd className="break-all text-t2">{run.submitted.model}</dd>
             <dt className="text-t3">cost</dt><dd className="text-t2">{run.submitted.cost ?? run.submitted.base_price ?? '—'}</dd>
           </dl>
         </details>

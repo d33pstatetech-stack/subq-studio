@@ -104,8 +104,11 @@ export async function handleLoras(request, env, path, url) {
   {
     const m = path.match(/^\/api\/loras\/custom\/(\d+)$/);
     if (m && request.method === 'DELETE') {
-      await env.DB.prepare('DELETE FROM custom_loras WHERE id = ?').bind(Number(m[1])).run();
-      return json({ ok: true, id: Number(m[1]) });
+      try {
+        const r = await env.DB.prepare('DELETE FROM custom_loras WHERE id = ?').bind(Number(m[1])).run();
+        if ((r.meta.changes || 0) === 0) return json({ error: 'custom LoRA not found' }, 404);
+        return json({ ok: true, id: Number(m[1]) });
+      } catch (e) { return json({ error: 'DB error: ' + String(e.message || e).slice(0, 200) }, 500); }
     }
     if (m && request.method === 'PATCH') {
       const body = await readJson(request);

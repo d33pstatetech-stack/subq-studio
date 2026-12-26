@@ -1,7 +1,7 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import type { ProviderInfo } from './lib/types'
 import { fetchHealth, fetchProviders } from './lib/api'
-import { Banner, Button, ConfirmProvider, EmptyState, ToastProvider, useToast } from './ui/primitives'
+import { Banner, Button, ConfirmProvider, EmptyState, Kbd, ToastProvider, useToast } from './ui/primitives'
 import Icon from './ui/Icon'
 import { useMediaQuery } from './lib/hooks'
 import { cn } from './ui/primitives'
@@ -51,6 +51,16 @@ function Shell() {
   const title = page ? `${NAV.find((n) => n.id === page)?.label ?? 'Studio'} · subq studio` : 'Not found · subq studio'
   useDocumentTitle(title)
 
+  // A client-side route change keeps the old scroll position and leaves focus on
+  // the control that navigated. Start the new view at the top and hand focus to
+  // its main region, so a keyboard or screen-reader user lands in the new page.
+  const firstRender = useRef(true)
+  useEffect(() => {
+    if (firstRender.current) { firstRender.current = false; return }
+    window.scrollTo(0, 0)
+    document.getElementById('main')?.focus({ preventScroll: true })
+  }, [page])
+
   const content = page === 'generate' ? <GeneratePage />
     : page === 'history' ? <HistoryPage />
     : page === 'loras' ? <LorasPage />
@@ -98,7 +108,8 @@ function Shell() {
               {p.label}
             </button>
           ))}
-          <kbd className="hidden rounded border border-line bg-s2 px-1.5 py-0.5 font-mono text-[11px] text-t3 lg:inline">{isMac ? '⌘K' : 'Ctrl K'}</kbd>
+          {/* The shortcut only exists on Generate; do not advertise it elsewhere. */}
+          {page === 'generate' ? <Kbd className="hidden lg:inline">{isMac ? '⌘K' : 'Ctrl K'}</Kbd> : null}
         </div>
       </header>
 

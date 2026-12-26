@@ -211,6 +211,8 @@ export default function HistoryPage() {
             emptyAction={filtered
               ? <Button size="sm" variant="secondary" onClick={clearFilters}>Clear filters</Button>
               : <Button size="sm" variant="primary" onClick={() => navigate('generate')}><Icon name="play" size={13} /> Generate something</Button>}
+            emptyTitle={filtered ? 'No runs match these filters' : 'No runs yet'}
+            emptyDescription={filtered ? 'Loosen or clear the filters above to see more runs.' : undefined}
           />
           {!loading && runs.length ? (
             <div className="flex flex-wrap items-center justify-center gap-3 py-1">

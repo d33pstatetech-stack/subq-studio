@@ -44,8 +44,8 @@ subq-studio/
       r2-presign.js       SigV4 presigned GET for provider fetches
     routes/               catalog, generate, history, enhance, loras, storage, balance, misc
   client/                 React 19 + Vite 8 + Tailwind 4 SPA
-  migrations/0001_init.sql  the entire schema
-  test/worker.test.js       unit tests for the shared logic
+  migrations/             numbered, additive SQL migrations (0001 … 0004)
+  test/                   node --test suites: worker, routes, security, catalog writes, provider schemas
   scripts/smoke-local.sh    end-to-end smoke test against local D1/R2
 ```
 
@@ -117,6 +117,10 @@ loop already is; a server queue would need a Durable Object or cron trigger.
 Closing the tab pauses the queue and it resumes on the next load at the first
 incomplete stage — a stage that already produced output is never re-submitted
 or paid for twice, and an in-flight job is polled rather than restarted.
+Because the queue is persisted in localStorage, every open tab sees the same
+items: a Web Lock (`studio.queue.pump`) makes exactly one tab the runner, and
+the others wait for it and take over if it is closed. A tab that cancels or
+changes the queue writes to storage; the runner adopts that and stops.
 
 ## Setup
 
@@ -143,8 +147,8 @@ npm run build:client && npx wrangler deploy
 `npm run db:migrate:local|remote` is `scripts/migrate.mjs`: it applies every
 `migrations/NNNN_*.sql` in numeric order, records the checksum in
 `schema_migrations`, and refuses to re-apply or silently accept an edited
-migration. `npm run db:migrate:dry-run` shows the plan without touching a
-database.
+migration. `node scripts/migrate.mjs --dry-run` shows the plan without touching
+a database; `npm run db:migrate:status` prints the ledger.
 
 Secrets (never in `wrangler.toml`): `MUAPI_API_KEY`, `REPLICATE_API_TOKEN`,
 `WAVESPEED_API_KEY`, `OPENROUTER_API_KEY`, `VENICE_API_KEY`, `EXPLABS_API_KEY`,
@@ -236,10 +240,13 @@ nudge by `0.01` without rounding manually entered values.
   wildcard. Security headers (CSP, `X-Frame-Options: DENY`, `nosniff`,
   `Referrer-Policy`, `Permissions-Policy`, COOP) are applied to API and SPA
   responses (`run_worker_first` routes assets through the Worker).
-- Request bodies are capped (1 MB JSON, 100 MB uploads with a streaming counter),
-  the output archiver refuses private/loopback/IP-literal/non-https URLs and
-  streams through a byte cap, and uploads are namespaced under `uploads/` with a
-  type allow-list and overwrite guard.
+- Request bodies are capped by bytes (1 MB JSON; 100 MB uploads, counted while
+  streaming into R2 in bounded parts rather than buffered whole), the output
+  archiver refuses private/loopback/IP-literal/non-https URLs and streams
+  through a byte cap, and uploads are namespaced under `uploads/` with a type
+  allow-list and overwrite guard. A stored object is handed to a provider's
+  ingest endpoint only up to 25 MB (that call holds it in memory); anything
+  larger needs the R2 API token so it can be exposed as a presigned URL.
 - Provider URLs returned by generation are treated as untrusted input: history
   and results prefer the archived R2 copy when one exists.
 - Keys live only in Worker secrets and never reach the browser. LLM override

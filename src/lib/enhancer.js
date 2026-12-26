@@ -69,19 +69,56 @@ export function validateLlmBaseUrl(raw) {
 }
 
 /**
+ * The stored key behind an unchanged (`***`) provider row.
+ *
+ * `apiKeyFrom` is the row's position in the *stored* chain, sent by a client
+ * that tracks its own reordering. Without it, an identical base URL + model
+ * wins over the array position: matching by position alone hands one
+ * provider's key to another after a reorder or a delete, and the next
+ * enhancement would send it to the wrong host.
+ */
+function storedKeyFor(stored, incoming, index, baseUrl) {
+  if (!Array.isArray(stored) || !stored.length) return '';
+  const ref = incoming && incoming.apiKeyFrom;
+  if (Number.isInteger(ref) && ref >= 0 && ref < stored.length) return String(stored[ref].apiKey || '');
+  const model = String((incoming && incoming.model) || '').trim();
+  const same = stored.find((s) => String(s.baseUrl || '').replace(/\/$/, '') === baseUrl && String(s.model || '').trim() === model);
+  if (same) return String(same.apiKey || '');
+  return String((stored[index] && stored[index].apiKey) || '');
+}
+
+/**
+ * The stored (unredacted) key a provider test may use.
+ * A row that was never saved with a key (`apiKey: ''`) only ever gets one
+ * from an exact base URL + model match: falling back to the array position
+ * would test a new row against another provider's stored key.
+ */
+export function resolveStoredTestKey(stored, provider, index, { allowIndex = false } = {}) {
+  if (!Array.isArray(stored) || !stored.length) return '';
+  const ref = provider && provider.apiKeyFrom;
+  if (Number.isInteger(ref) && ref >= 0 && ref < stored.length) return String(stored[ref].apiKey || '');
+  const baseUrl = String((provider && provider.baseUrl) || '').replace(/\/$/, '');
+  const model = String((provider && provider.model) || '').trim();
+  const same = stored.find((s) => String(s.baseUrl || '').replace(/\/$/, '') === baseUrl && String(s.model || '').trim() === model);
+  if (same) return String(same.apiKey || '');
+  return allowIndex ? String((stored[index] && stored[index].apiKey) || '') : '';
+}
+
+/**
  * Persist the chain. Returns { providers (redacted), errors }.
  * Keys are stored in D1 in plaintext — acceptable for a single-operator tool
  * behind Cloudflare Access, and documented as such in the README.
  */
 export async function saveLLMConfig(env, incoming) {
   const existing = await getLLMConfig(env);
+  const stored = existing.providers || [];
   const errors = [];
   const providers = (incoming.providers || []).map((p, i) => {
     const baseUrl = String(p.baseUrl || DEFAULT_LLM_BASE_URL).trim().replace(/\/$/, '');
     const invalid = validateLlmBaseUrl(baseUrl);
     if (invalid) { errors.push(`providers[${i}]: ${invalid}`); return null; }
     let apiKey = String(p.apiKey || '').trim();
-    if (apiKey === '***' && existing.providers[i]) apiKey = existing.providers[i].apiKey;
+    if (apiKey === '***') apiKey = storedKeyFor(stored, p, i, baseUrl);
     const out = { baseUrl, model: String(p.model || '').trim(), apiKey };
     const named = String(p.apiKeyEnv || '').trim();
     if (/^[A-Z][A-Z0-9_]*$/.test(named)) out.apiKeyEnv = named;

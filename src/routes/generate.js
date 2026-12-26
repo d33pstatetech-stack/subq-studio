@@ -93,7 +93,9 @@ export async function handleGeneration(request, env, path, url, ctx) {
     try {
       res = await provider.submit(env, model, payload, { preferWait: !!body.preferWait });
     } catch (e) {
-      return json({ error: 'Network error', message: e.message }, 502);
+      // The request left this Worker: the provider may have accepted the job
+      // even though the answer never came back, so say so before a retry pays twice.
+      return json({ error: 'Network error', message: `${e.message}. The provider may have accepted the job — check its history before retrying.` }, 502);
     }
     if (!res.ok) {
       return json({ error: `${provider.label} error (${res.status})`, message: res.error || 'unknown', status: res.status, data: res.data ?? null }, res.status >= 400 && res.status < 600 ? res.status : 502);

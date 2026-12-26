@@ -49,6 +49,8 @@ let container: HTMLDivElement
 
 beforeEach(() => {
   ;(globalThis as any).IS_REACT_ACT_ENVIRONMENT = true
+  window.history.replaceState(null, '', '/')
+  window.scrollTo = () => {} // jsdom has no viewport to scroll
   container = document.createElement('div')
   document.body.appendChild(container)
   vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
@@ -101,6 +103,52 @@ describe('subq studio SPA', () => {
       await act(async () => { (btn as HTMLButtonElement).click(); await new Promise((r) => setTimeout(r, 20)) })
       expect(container.textContent?.length).toBeGreaterThan(20)
     }
+  })
+
+  it('flattens the current folder into a paginated image gallery and restores the folder view', async () => {
+    const fetch = vi.mocked(globalThis.fetch)
+    const fallback = fetch.getMockImplementation()!
+    const requests: string[] = []
+    const object = (key: string) => ({ key, uploaded: '2026-12-20T00:00:00Z', size: 100 })
+    fetch.mockImplementation(async (input, init) => {
+      const url = new URL(String(input), 'https://studio.test')
+      if (url.pathname !== '/api/storage/list') return fallback(input, init)
+      requests.push(url.search)
+      const prefix = url.searchParams.get('prefix') ?? ''
+      const recursive = url.searchParams.get('recursive') === '1'
+      const next = url.searchParams.has('cursor')
+      const folders = !prefix ? ['runs/'] : recursive ? [] : ['runs/2026/']
+      const objects = prefix ? recursive
+        ? next ? [object('runs/2026/12/later.webp')] : [object('runs/cover.png'), object('runs/2026/cover.png'), object('runs/2026/clip.mp4')]
+        : [object('runs/cover.png')] : []
+      const truncated = recursive && !next
+      return Response.json({ configured: true, prefix, recursive, folders, objects, truncated, cursor: truncated ? 'page-two' : null })
+    })
+
+    const click = async (label: string) => {
+      const button = [...container.querySelectorAll('button')].find((b) => b.textContent?.trim() === label)
+      expect(button, label).toBeTruthy()
+      await act(async () => button!.click())
+    }
+    const thumbnails = () => [...container.querySelectorAll<HTMLImageElement>('ul img')]
+      .map((img) => new URLSearchParams(img.getAttribute('src')!.split('?')[1]).get('key'))
+
+    await render()
+    await click('Files')
+    await click('runs/')
+    expect(thumbnails()).toEqual(['runs/cover.png'])
+    expect(container.textContent).toContain('2026/')
+    await click('Flatten')
+    expect(container.querySelector('button[aria-pressed="true"]')?.textContent).toContain('Flatten')
+    expect(thumbnails()).toEqual(['runs/cover.png', 'runs/2026/cover.png'])
+    expect(container.textContent).not.toContain('clip.mp4')
+    await click('Load more images')
+    expect(thumbnails()).toEqual(['runs/cover.png', 'runs/2026/cover.png', 'runs/2026/12/later.webp'])
+    expect(requests.at(-1)).toBe('?prefix=runs%2F&recursive=1&cursor=page-two')
+    await click('Flatten')
+    expect(thumbnails()).toEqual(['runs/cover.png'])
+    expect(container.textContent).toContain('2026/')
+    expect(requests.at(-1)).toBe('?prefix=runs%2F')
   })
 
   it('selects a model and renders its parameters', async () => {

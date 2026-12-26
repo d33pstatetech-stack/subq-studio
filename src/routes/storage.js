@@ -8,17 +8,22 @@
  *   POST   /api/storage/resolve   {key}    -> provider-hosted URL or presigned URL
  *   DELETE /api/storage/object    ?key=
  */
-import { json, readJson, serveR2Object } from '../lib/http.js';
+import { json, readJson, serveR2Object, limitStream, putStream } from '../lib/http.js';
 import { getProvider } from '../lib/providers.js';
 import { r2PresignGet } from '../lib/r2-presign.js';
-import { readCappedBody } from '../lib/body.js';
 
 const FREE_TIER_BYTES = 10737418240; // 10 GB
 const USAGE_TTL_MS = 5 * 60 * 1000;
 let usageCache = { at: 0, data: null };
 
-/** Worker-side upload ceiling (the presigned flow exists for anything bigger). */
+/** Upload ceiling (the platform request limit); the body is streamed, never buffered whole. */
 export const MAX_UPLOAD_BYTES = 100 * 1024 * 1024;
+/**
+ * Largest object handed to a provider's ingest endpoint: that call needs the
+ * whole file in memory twice, so bigger objects must be exposed by URL.
+ */
+export const MAX_INGEST_BYTES = 25 * 1024 * 1024;
+const MAX_DATA_URI_BYTES = 12 * 1024 * 1024;
 const UPLOAD_NAMESPACE = 'uploads';
 const MAX_KEY_LENGTH = 512;
 
@@ -102,26 +107,37 @@ export async function handleStorage(request, env, path, url) {
   if (path === '/api/storage/upload' && request.method === 'POST') {
     if (!env.MEDIA) return json({ configured: false }, 500);
     const key = normaliseUploadKey(url.searchParams.get('key'));
-    if (!key) return json({ error: 'key query param required (letters, digits, . _ - and / only)' }, 400);
+    if (!key) return json({ error: 'key query param required (no empty, "." or ".." path segments)' }, 400);
     const ct = (request.headers.get('content-type') || 'application/octet-stream').split(';')[0].trim().toLowerCase();
     const typeProblem = checkUploadType(ct, key);
     if (typeProblem) return json({ error: typeProblem }, 415);
-    // Size is checked from Content-Length *and* while reading, because a
+    // Size is checked from Content-Length *and* while streaming, because a
     // chunked upload declares nothing.
-    const bytes = await readCappedBody(request, MAX_UPLOAD_BYTES);
-    if (!bytes.byteLength) return json({ error: 'empty body' }, 400);
+    const tooLarge = `File is larger than the ${Math.round(MAX_UPLOAD_BYTES / 1048576)} MB upload limit. Compress it or split it first.`;
+    const declared = Number(request.headers.get('content-length') || 0);
+    if (declared > MAX_UPLOAD_BYTES) return json({ error: tooLarge }, 413);
     const existing = await env.MEDIA.head(key);
     if (existing && url.searchParams.get('overwrite') !== '1') {
       return json({ error: 'key already exists; pass ?overwrite=1 to replace it', key, exists: true, size: existing.size }, 409);
     }
-    await env.MEDIA.put(key, bytes, { httpMetadata: { contentType: ct } });
-    return json({ ok: true, key, size: bytes.byteLength, contentType: ct });
+    if (!request.body) return json({ error: 'empty body' }, 400);
+    try {
+      // Never trust the declared length: the stream is counted as it lands.
+      const asset = await putStream(env.MEDIA, key, limitStream(request.body, MAX_UPLOAD_BYTES), 0, MAX_UPLOAD_BYTES, { httpMetadata: { contentType: ct } });
+      return json({ ok: true, key, size: asset.size, contentType: ct });
+    } catch (e) {
+      const message = String((e && e.message) || e);
+      if (e && e.status === 413) return json({ error: tooLarge }, 413);
+      if (/empty file/.test(message)) return json({ error: 'empty body' }, 400);
+      throw e;
+    }
   }
 
   /**
    * Resolve an R2 key into something an upstream provider can fetch.
    * Preference order:
-   *   1. Ask the target provider to ingest the bytes (the adapter decides).
+   *   1. Ask the target provider to ingest the bytes (the adapter decides;
+   *      only for objects small enough to hold in memory).
    *   2. Presign a GET URL against R2 (WaveSpeed can pull from any public URL).
    *   3. A data URI for small files when neither is possible.
    */
@@ -136,7 +152,8 @@ export async function handleStorage(request, env, path, url) {
     const obj = await env.MEDIA.get(key);
     if (!obj) return json({ error: 'not found' }, 404);
 
-    if (typeof provider.resolveUpload === 'function') {
+    const canPresign = !!(env.R2_ACCESS_KEY_ID && env.R2_SECRET_ACCESS_KEY && env.R2_ACCOUNT_ID);
+    if (typeof provider.resolveUpload === 'function' && obj.size <= MAX_INGEST_BYTES) {
       try {
         const uploaded = await provider.resolveUpload(env, obj, key);
         if (uploaded && uploaded.url) return json({ url: uploaded.url, key, via: uploaded.via });
@@ -144,18 +161,23 @@ export async function handleStorage(request, env, path, url) {
         return json({ error: String((e && e.message) || e) }, e && e.status === 413 ? 413 : 502);
       }
     }
-    if (env.R2_ACCESS_KEY_ID && env.R2_SECRET_ACCESS_KEY && env.R2_ACCOUNT_ID) {
+    if (canPresign) {
       const presigned = await r2PresignGet(env, key, 3600);
       return json({ url: presigned.url, key, via: 'presigned-url', expiresIn: presigned.expiresIn });
     }
-    if (obj.size <= 12 * 1024 * 1024) {
+    if (obj.size <= MAX_DATA_URI_BYTES) {
       const ct = obj.httpMetadata?.contentType || 'application/octet-stream';
       const bytes = new Uint8Array(await obj.arrayBuffer());
       let bin = '';
       for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
       return json({ url: `data:${ct};base64,${btoa(bin)}`, key, via: 'data-uri' });
     }
-    return json({ error: 'No way to expose this file to the provider: configure R2 API token secrets for presigned URLs, or use MuAPI for upload.' }, 422);
+    const mb = (n) => Math.round(n / 1048576);
+    return json({
+      error: obj.size > MAX_INGEST_BYTES
+        ? `Files over ${mb(MAX_INGEST_BYTES)} MB cannot be handed to the provider directly, and no presigned URL is configured. Set R2_ACCESS_KEY_ID / R2_SECRET_ACCESS_KEY / R2_ACCOUNT_ID so the provider can fetch a signed link.`
+        : `No way to expose this file to the provider: configure R2 API token secrets for presigned URLs, or use MuAPI for upload.`,
+    }, 422);
   }
 
   if (path === '/api/storage/object' && request.method === 'DELETE') {

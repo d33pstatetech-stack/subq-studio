@@ -136,8 +136,12 @@ export async function handleMisc(request, env, path, url, ctx, auth) {
     if (!body) return json({ error: 'Invalid JSON' }, 400);
     const prob = Number(body.probability);
     if (!body.app || !body.question || !Number.isFinite(prob)) return json({ error: 'app, question, probability required' }, 400);
-    await env.DB.prepare('INSERT INTO judge_verdicts (app, model, question, probability, elapsed_ms) VALUES (?, ?, ?, ?, ?)')
-      .bind(String(body.app).slice(0, 40), String(body.model || '').slice(0, 200), String(body.question).slice(0, 80), prob, Number(body.elapsed_ms) || null).run();
+    try {
+      await env.DB.prepare('INSERT INTO judge_verdicts (app, model, question, probability, elapsed_ms) VALUES (?, ?, ?, ?, ?)')
+        .bind(String(body.app).slice(0, 40), String(body.model || '').slice(0, 200), String(body.question).slice(0, 80), prob, Number(body.elapsed_ms) || null).run();
+    } catch (e) {
+      return json({ ok: false, error: 'Could not record the verdict: ' + String(e.message || e).slice(0, 160) }, 500);
+    }
     return json({ ok: true });
   }
 

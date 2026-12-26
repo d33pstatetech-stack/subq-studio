@@ -21,7 +21,7 @@
 import { json, readJson, intParam } from '../lib/http.js';
 import {
   callLLM, buildEnhancerSystemPrompt, persistEnhancement,
-  getLLMConfig, redactLLMConfig, saveLLMConfig, testLlmProvider,
+  getLLMConfig, redactLLMConfig, saveLLMConfig, testLlmProvider, resolveStoredTestKey,
   enhancementRejectReason,
 } from '../lib/enhancer.js';
 import { getPromptGuide, resolveGuideKey } from '../lib/prompt-guides.js';
@@ -45,8 +45,8 @@ function resolveTestProvider(body, cfg) {
   if (body && body.provider && typeof body.provider === 'object') {
     const p = { ...body.provider };
     if (String(p.apiKey || '') === '***' || !p.apiKey) {
-      const match = stored.find((s) => s.baseUrl === p.baseUrl && s.model === p.model) || stored[Number(body.index)];
-      if (match && match.apiKey) p.apiKey = match.apiKey;
+      const key = resolveStoredTestKey(stored, p, Number(body.index), { allowIndex: String(p.apiKey || '') === '***' });
+      if (key) p.apiKey = key;
     }
     return p;
   }
@@ -114,9 +114,10 @@ export async function handleEnhance(request, env, path, url) {
     if (!r.ok) return json({ error: 'All LLM providers failed', message: r.error, providersTried: r.tried || [], modelId: model.id }, 502);
 
     const encoder = new TextEncoder();
+    const reader = r.stream.getReader();
+    let abandoned = false;
     const stream = new ReadableStream({
       async start(controller) {
-        const reader = r.stream.getReader();
         try {
           for (;;) {
             const { done, value } = await reader.read();
@@ -124,6 +125,8 @@ export async function handleEnhance(request, env, path, url) {
             controller.enqueue(value);
           }
           const final = await r.result;
+          // A client that hung up mid-stream must not leave half a prompt in history.
+          if (abandoned) return;
           const reject = enhancementRejectReason(final.content, rawPrompt);
           if (final.content && !reject) {
             const persisted = await persistEnhancement(env, {
@@ -139,6 +142,11 @@ export async function handleEnhance(request, env, path, url) {
         } catch (e) {
           try { controller.error(e); } catch { /* already closed */ }
         }
+      },
+      // Without this a closed tab leaves the upstream LLM streaming to nobody.
+      async cancel(reason) {
+        abandoned = true;
+        try { await reader.cancel(reason); } catch { /* already gone */ }
       },
     });
     return new Response(stream, {

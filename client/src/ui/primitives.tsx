@@ -620,7 +620,9 @@ const TOAST_MS = { success: 4000, info: 4000, error: 7000 }
 function ToastItem({ t, onDismiss }: { t: ToastMsg; onDismiss: (id: number) => void }) {
   const [paused, setPaused] = useState(false)
   useEffect(() => {
-    if (paused) return
+    // An error can carry a job id or a recovery step: it stays until dismissed.
+    // Success and info messages are acknowledgements and may leave on their own.
+    if (paused || t.tone === 'error') return
     const id = setTimeout(() => onDismiss(t.id), TOAST_MS[t.tone])
     return () => clearTimeout(id)
   }, [paused, t.id, t.tone, onDismiss])

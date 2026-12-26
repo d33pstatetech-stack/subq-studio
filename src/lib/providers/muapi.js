@@ -17,7 +17,7 @@ const BASE = 'https://api.muapi.ai/api/v1';
 const OPENAPI_URL = 'https://api.muapi.ai/openapi.json';
 const MUAPI_FAIL = ['failed', 'error', 'canceled', 'cancelled', 'timeout'];
 const MUAPI_DONE = ['completed', 'succeeded', 'success'];
-const MAX_UPLOAD_BYTES = 100 * 1024 * 1024;
+const MAX_UPLOAD_BYTES = 25 * 1024 * 1024; // ingest holds the file twice in memory
 const DETAIL_CONCURRENCY = 5;
 const DETAIL_TIMEOUT_MS = 8_000;
 // Keep the bulk requests and detail lookups below the Worker subrequest ceiling.
@@ -320,7 +320,7 @@ export const muapi = {
   async resolveUpload(env, obj, key) {
     if (!this.apiKey(env)) return null;
     if (obj.size > MAX_UPLOAD_BYTES) {
-      const err = new Error('file too large (100MB cap)');
+      const err = new Error('file too large (25MB cap)');
       err.status = 413;
       throw err;
     }

@@ -192,6 +192,12 @@ export function isAllowedArchiveUrl(raw, env) {
   return true;
 }
 
+function fileTooLarge(maxBytes) {
+  const err = new Error('file too large (>' + Math.round(maxBytes / 1048576) + 'MB)');
+  err.status = 413;
+  return err;
+}
+
 /** Wrap a byte stream so it aborts once it exceeds maxBytes. */
 export function limitStream(body, maxBytes) {
   const reader = body.getReader();
@@ -202,7 +208,7 @@ export function limitStream(body, maxBytes) {
       if (done) { controller.close(); return; }
       total += value.byteLength;
       if (total > maxBytes) {
-        controller.error(new Error('file too large (>' + Math.round(maxBytes / 1048576) + 'MB)'));
+        controller.error(fileTooLarge(maxBytes));
         try { await reader.cancel(); } catch { /* already gone */ }
         return;
       }
@@ -212,13 +218,20 @@ export function limitStream(body, maxBytes) {
   });
 }
 
-// R2 put requires a known length on Workers. For chunked/encoded responses,
-// send fixed-size byte arrays instead of buffering a whole video.
-async function putArchive(bucket, key, body, length, maxBytes, options) {
+/**
+ * Store a byte stream in R2 without holding all of it in memory.
+ *
+ * R2 put requires a known length on Workers. With one (`length > 0` and
+ * FixedLengthStream available) the bytes are piped straight through;
+ * otherwise they are buffered one fixed-size part at a time and sent as a
+ * multipart upload, which is also how an oversized stream is cut off early
+ * instead of after the fact.
+ */
+export async function putStream(bucket, key, body, length, maxBytes, options) {
   if (length > 0 && typeof FixedLengthStream !== 'undefined') {
     const stream = new FixedLengthStream(length);
     await Promise.all([bucket.put(key, stream.readable, options), body.pipeTo(stream.writable)]);
-    return;
+    return { key, size: length };
   }
   const partSize = 8 * 1024 * 1024;
   const reader = body.getReader();
@@ -230,7 +243,7 @@ async function putArchive(bucket, key, body, length, maxBytes, options) {
       const { done, value } = await reader.read();
       if (done) break;
       total += value.byteLength;
-      if (total > maxBytes) throw new Error('file too large');
+      if (total > maxBytes) throw fileTooLarge(maxBytes);
       for (let offset = 0; offset < value.byteLength;) {
         if (used === buffer.length) {
           upload ??= await bucket.createMultipartUpload(key, options);
@@ -249,6 +262,7 @@ async function putArchive(bucket, key, body, length, maxBytes, options) {
     } else {
       await bucket.put(key, buffer.subarray(0, used), options);
     }
+    return { key, size: total };
   } catch (e) {
     if (upload) await upload.abort().catch(() => {});
     await reader.cancel().catch(() => {});
@@ -290,7 +304,7 @@ export async function archiveUrl(env, { url, provider, model, jobId, index = 0, 
     }
     if (!up.ok || !up.body) throw new Error('fetch HTTP ' + up.status);
     const len = Number(up.headers.get('content-length') || 0);
-    if (len > maxBytes) throw new Error('file too large (>' + Math.round(maxBytes / 1048576) + 'MB)');
+    if (len > maxBytes) throw fileTooLarge(maxBytes);
     const ct = (up.headers.get('content-type') || 'application/octet-stream').split(';')[0].trim().toLowerCase();
     const ext = extFor(ct, url);
     const d = new Date(), p = (n) => String(n).padStart(2, '0');
@@ -301,7 +315,7 @@ export async function archiveUrl(env, { url, provider, model, jobId, index = 0, 
     const job = hash && Array.from(hash.slice(0, 16), (b) => b.toString(16).padStart(2, '0')).join('');
     const key = job ? `${provider}/jobs/${job}/${index}.${ext}` : `${provider}/${day}/${slug}-${stamp}-${crypto.randomUUID()}.${ext}`;
     const knownLength = !up.headers.get('content-encoding') || up.headers.get('content-encoding') === 'identity';
-    await putArchive(env.MEDIA, key, up.body, knownLength && Number.isSafeInteger(len) ? len : 0, maxBytes, { httpMetadata: { contentType: ct } });
+    await putStream(env.MEDIA, key, up.body, knownLength && Number.isSafeInteger(len) ? len : 0, maxBytes, { httpMetadata: { contentType: ct } });
     const head = await env.MEDIA.head(key);
     if (!head || !head.size) throw new Error('R2 put succeeded but object has zero size');
     return { key, size: head.size, contentType: ct };
@@ -398,6 +412,8 @@ export const MAX_JSON_BYTES = 1048576; // 1 MB
 /**
  * Read a JSON body, or return null (callers answer 400 Invalid JSON).
  * Throws an error with `.status = 413` when the body is over `maxBytes`.
+ * The cap is on bytes, not characters: a UTF-8 body can be up to four times
+ * the length of its decoded string.
  */
 export async function readJson(request, maxBytes = MAX_JSON_BYTES) {
   const declared = Number(request.headers.get('content-length') || 0);
@@ -406,12 +422,13 @@ export async function readJson(request, maxBytes = MAX_JSON_BYTES) {
     err.status = 413;
     throw err;
   }
-  const text = await request.text();
-  if (text.length > maxBytes) {
+  const bytes = await request.arrayBuffer();
+  if (bytes.byteLength > maxBytes) {
     const err = new Error(`Request body too large (${maxBytes} byte cap)`);
     err.status = 413;
     throw err;
   }
+  const text = new TextDecoder().decode(bytes);
   if (!text.trim()) return null;
   try { return JSON.parse(text); } catch { return null; }
 }

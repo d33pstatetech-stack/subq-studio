@@ -1,3 +1,4 @@
+import { useRef } from 'react'
 import type { Model, ProviderId, ProviderInfo } from '../lib/types'
 import { Badge, Button, EmptyState, IconButton, Input, ProviderBadge, Segmented, Skeleton } from '../ui/primitives'
 import Icon from '../ui/Icon'
@@ -41,6 +42,21 @@ export default function ModelBrowser({
 }) {
   const configured = providers.filter((p) => p.configured).map((p) => p.id)
   const filtered = filters.provider !== 'all' || filters.group !== 'all' || filters.category !== 'all' || !!query.trim()
+  const listRef = useRef<HTMLDivElement>(null)
+
+  // Tabbing through sixty rows is the slow way down a catalog: the arrow keys
+  // move within the list, Tab still leaves it.
+  function onListKeyDown(e: React.KeyboardEvent<HTMLDivElement>) {
+    if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(e.key)) return
+    const rows = [...(listRef.current?.querySelectorAll<HTMLButtonElement>('button[aria-pressed]') ?? [])]
+    if (!rows.length) return
+    e.preventDefault()
+    const i = rows.indexOf(document.activeElement as HTMLButtonElement)
+    if (e.key === 'Home') rows[0].focus()
+    else if (e.key === 'End') rows[rows.length - 1].focus()
+    else if (i === -1) rows[0].focus()
+    else rows[Math.min(rows.length - 1, Math.max(0, i + (e.key === 'ArrowDown' ? 1 : -1)))].focus()
+  }
 
   return (
     <div className="flex min-h-0 flex-col gap-2.5">
@@ -69,7 +85,7 @@ export default function ModelBrowser({
         <span className="shrink-0 text-micro text-t3" aria-live="polite">{models.length.toLocaleString()}{total > models.length ? ` / ${total.toLocaleString()}` : ''}</span>
       </div>
 
-      <div className={cn('-mr-1 flex min-h-0 flex-col gap-1 overflow-y-auto pr-1', compact ? 'max-h-[60dvh]' : 'flex-1')}
+      <div ref={listRef} onKeyDown={onListKeyDown} className={cn('-mr-1 flex min-h-0 flex-col gap-1 overflow-y-auto pr-1', compact ? 'max-h-[60dvh]' : 'flex-1')}
         role="group" aria-label="Models">
         {loading ? (
           Array.from({ length: 8 }).map((_, i) => <Skeleton key={i} className="h-14 w-full" />)
@@ -82,6 +98,9 @@ export default function ModelBrowser({
           const active = key === selectedKey
           return (
             <button key={key} type="button" aria-pressed={active} onClick={() => onSelect(m)}
+              // The name itself wraps in full; the tooltip carries the exact id
+              // (and the name again when it differs) for a model that is being compared.
+              title={m.id === m.name ? m.name : `${m.name}\n${m.id}`}
               className={cn('group w-full shrink-0 space-y-1.5 rounded-xl border px-2.5 py-2 text-left transition-colors',
                 active ? 'border-accent/50 bg-accent/10' : 'border-transparent hover:border-line hover:bg-s2')}>
               <span className="block wrap-anywhere text-fine font-semibold text-t1">{m.name}</span>

@@ -201,7 +201,7 @@ export default function UpscaleDialog({ open, onClose, sourceUrl }: {
             : <span className="grid size-12 shrink-0 place-items-center rounded-lg border border-line bg-s3 text-t3"><Icon name={mediaKind(sourceUrl || '') === 'video' ? 'video' : 'file'} size={16} /></span>}
           <div className="min-w-0 flex-1">
             <p className="text-micro font-bold tracking-wider text-t3 uppercase">Source</p>
-            <p className="truncate font-mono text-micro text-t2">{sourceUrl || 'no output selected'}</p>
+            <p className="wrap-anywhere font-mono text-micro text-t2">{sourceUrl || 'no output selected'}</p>
           </div>
           <Badge tone="neutral" className="shrink-0">{mediaKind(sourceUrl || '')}</Badge>
         </div>
@@ -299,7 +299,7 @@ function StageParams({ stage, errors, onChange, onPrompt }: {
   return (
     <div className="mt-2">
       <ParamForm schema={schema} params={{ ...stage.params, prompt: stage.prompt || '' }}
-        provider={stage.provider} showPrompt errors={errors}
+        showPrompt errors={errors}
         onChange={(name, value) => (name === 'prompt' ? onPrompt(value == null ? '' : String(value)) : onChange(name, value))} />
     </div>
   )

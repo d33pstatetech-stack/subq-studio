@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { Lora, Model, ModelDetail, Prediction, ProviderId, ProviderInfo, Run } from '../lib/types'
 import {
-  cancelPrediction, estimate, fetchCategories, fetchModel, fetchModels, fetchProviders, fetchRuns,
+  ApiError, cancelPrediction, copyToClipboard, estimate, fetchCategories, fetchModel, fetchModels, fetchProviders, fetchRuns,
   generate, pollPrediction, rateRunByJob, runAssets, saveOutputs, streamEnhance, syncCatalog,
 } from '../lib/api'
 import ModelBrowser, { type ModelFilters } from '../components/ModelBrowser'
@@ -211,9 +211,21 @@ export default function GeneratePage() {
       // Separate requests give each provider its own Worker subrequest budget.
       const targets = ['muapi', 'replicate', 'wavespeed'] as const
       const results = await Promise.allSettled(targets.map((target) => syncCatalog(target)))
-      const failed = results.filter((result) => result.status === 'rejected').length
-      const summary = results.map((result, index) => `${targets[index]}: ${result.status === 'fulfilled' ? `${result.value.total} models` : (result.reason as Error).message}`).join(' · ')
-      toast(failed === targets.length ? 'Catalog sync failed' : failed ? 'Catalog partially refreshed' : 'Catalog synced', failed ? 'error' : 'success', summary)
+      const describe = (result: PromiseSettledResult<any>, index: number) => {
+        const name = targets[index]
+        if (result.status === 'fulfilled') return `${name}: ${result.value.total ?? '?'} models`
+        const reason = result.reason
+        // The two-hour cooldown keeps the shared D1 quota safe: a provider
+        // inside it still has a fresh catalog, so this is not a failure.
+        if (reason instanceof ApiError && reason.status === 429) return `${name}: already fresh (${reason.message.replace(/\.$/, '')})`
+        return `${name}: ${(reason as Error).message}`
+      }
+      const failed = results.filter((result) => result.status === 'rejected' && !(result.reason instanceof ApiError && result.reason.status === 429)).length
+      const summary = results.map(describe).join(' · ')
+      if (failed === targets.length) toast('Catalog sync failed', 'error', summary)
+      else if (failed) toast('Catalog partially refreshed', 'error', summary)
+      else if (results.some((result) => result.status === 'rejected')) toast('Catalog is already fresh', 'info', summary)
+      else toast('Catalog synced', 'success', summary)
       setCatalogRevision((revision) => revision + 1)
       void loadModels(false)
     } catch (e) {
@@ -408,8 +420,11 @@ export default function GeneratePage() {
       toast(target.multiple ? 'Added as input' : 'Set as input', 'success', target.name)
       return
     }
-    navigator.clipboard?.writeText(url).catch(() => {})
-    toast('URL copied', 'info', 'This model accepts no media input of that kind, so the URL is on your clipboard.')
+    void copyToClipboard(url).then((copied) => toast(
+      copied ? 'URL copied' : 'Could not copy',
+      copied ? 'info' : 'error',
+      copied ? 'This model accepts no media input of that kind, so the URL is on your clipboard.' : 'This model accepts no media input of that kind, and the clipboard was unavailable.',
+    ))
   }
 
   const errors = useMemo(() => parameterErrors(detail?.paramSchema, { ...params, prompt: prompt.trim() }), [detail, params, prompt])
@@ -484,6 +499,14 @@ export default function GeneratePage() {
   const canGenerate = !resumable && schemaReady && (!needsPrompt || !!prompt.trim()) && !Object.keys(errors).length && run.phase !== 'polling' && run.phase !== 'submitting'
   canGenerateRef.current = canGenerate
   const busy = run.phase === 'polling' || run.phase === 'submitting'
+  // Generate stays disabled (a click spends money), so say what is missing.
+  const blockedReason = busy ? null
+    : resumable ? 'Resume the interrupted check first.'
+    : !selected ? 'Pick a model to start.'
+    : !schemaReady ? (loadingDetail ? 'Loading the model parameters…' : 'The model schema is unavailable. Pick the model again.')
+    : parameterErrorNames.length ? `Fix ${parameterErrorNames.length} parameter${parameterErrorNames.length > 1 ? 's' : ''} first.`
+    : errors.prompt ? (prompt.trim() ? `Prompt: ${errors.prompt}` : 'Write a prompt first.')
+    : null
 
   useHotkey({ key: 'Enter', meta: true }, () => { if (canGenerateRef.current) void doGenerate() })
 
@@ -501,15 +524,17 @@ export default function GeneratePage() {
   )
 
   return (
-    <div className="grid min-h-0 flex-1 gap-3 lg:grid-cols-[minmax(260px,320px)_minmax(0,1fr)] xl:grid-cols-[minmax(260px,320px)_minmax(0,1fr)_minmax(320px,420px)]">
+    // Below xl the page scrolls: every panel keeps its natural height. Only the
+    // three-column studio at xl is pinned to the viewport with its own scrollers.
+    <div className="grid gap-3 lg:grid-cols-[minmax(240px,300px)_minmax(0,1fr)] xl:min-h-0 xl:flex-1 xl:grid-cols-[minmax(220px,280px)_minmax(360px,1fr)_minmax(280px,380px)]">
       {/* ── model browser (persistent from lg up) ── */}
-      <aside className="panel hidden min-h-0 flex-col p-3 lg:flex" aria-label="Models">
+      <aside className="panel hidden flex-col p-3 lg:sticky lg:top-0 lg:flex lg:h-[calc(100dvh-5.5rem)] lg:self-start xl:static xl:col-span-1 xl:h-auto xl:min-h-0 xl:self-stretch" aria-label="Models">
         <h2 className="mb-2 flex items-center gap-2 text-micro font-bold tracking-wider text-t3 uppercase"><Icon name="grid" size={13} /> Models</h2>
         {renderBrowser()}
       </aside>
 
       {/* ── composer ── */}
-      <section className="flex min-h-0 min-w-0 flex-col gap-3" aria-label="Composer">
+      <section className="flex min-w-0 flex-col gap-3 xl:min-h-0" aria-label="Composer">
         {/* selected model header */}
         <div className="panel flex flex-wrap items-center gap-x-3 gap-y-2 p-3">
           {selected ? (
@@ -543,7 +568,7 @@ export default function GeneratePage() {
         </div>
 
         {/* prompt / params */}
-        <div className="panel flex min-h-0 flex-col gap-3 p-3">
+        <div className="panel flex flex-col gap-3 p-3 xl:min-h-0">
           <div className="flex flex-wrap items-center gap-2">
             <Segmented value={tab} onChange={setTab} label="Composer sections" options={[{ value: 'prompt', label: 'Prompt', icon: 'text' }, { value: 'params', label: 'Parameters', icon: 'settings' }]} />
             <span className="ml-auto text-micro text-t3" aria-live="polite">
@@ -559,7 +584,8 @@ export default function GeneratePage() {
                 aria-invalid={!!prompt.trim() && !!errors.prompt} aria-describedby={prompt.trim() && errors.prompt ? 'generation-prompt-error' : undefined} />
               {prompt.trim() && errors.prompt ? <p id="generation-prompt-error" role="alert" className="text-micro text-crit">{errors.prompt}</p> : null}
               <div className="flex flex-wrap items-center gap-1.5">
-                <Button size="sm" variant="primary" onClick={doEnhance} disabled={enhancing || !selected} loading={enhancing}>
+                {/* Generate is the one primary action; Enhance is a helper on the way there. */}
+                <Button size="sm" variant="secondary" onClick={doEnhance} disabled={enhancing || !selected} loading={enhancing}>
                   <Icon name="sparkles" size={13} /> Enhance
                 </Button>
                 {enhancing ? <Button size="sm" variant="ghost" onClick={stopEnhance}><Icon name="stop" size={12} /> Stop</Button> : null}
@@ -618,8 +644,8 @@ export default function GeneratePage() {
             </div>
           ) : (
             loadingDetail ? <div className="grid place-items-center py-10" aria-busy="true"><Spinner /><span className="sr-only">Loading parameters…</span></div>
-              : detail ? <div className="min-h-0 overflow-y-auto pr-1">
-                  <ParamForm schema={detail.paramSchema} params={params} provider={provider}
+              : detail ? <div className="pr-1 xl:min-h-0 xl:overflow-y-auto">
+                  <ParamForm schema={detail.paramSchema} params={params}
                     errors={errors}
                     onChange={(name, value) => setParams((p) => ({ ...p, [name]: value }))} />
                 </div>
@@ -640,10 +666,12 @@ export default function GeneratePage() {
             {busy
               ? <Button variant="danger" onClick={doCancel}><Icon name="stop" size={13} /> Stop</Button>
               : <Button variant="primary" size="lg" onClick={doGenerate} disabled={!canGenerate}
+                  aria-describedby={blockedReason ? 'generate-blocked' : undefined}
                   title="Generate (Ctrl/⌘ + Enter)">
                   <Icon name="play" size={13} /> Generate
                 </Button>}
           </div>
+          {blockedReason ? <p id="generate-blocked" className="text-micro text-t3" aria-live="polite">{blockedReason}</p> : null}
           {tab === 'prompt' && parameterErrorNames.length ? (
             <Button variant="ghost" size="sm" className="self-start text-warn" onClick={() => setTab('params')}>
               Review parameters ({parameterErrorNames.length} to fix)
@@ -659,7 +687,7 @@ export default function GeneratePage() {
       </section>
 
       {/* ── results ── */}
-      <aside className="min-h-0 xl:sticky xl:top-0 xl:self-start">
+      <aside className="min-w-0 lg:col-start-2 xl:col-span-1 xl:col-start-auto xl:min-h-0 xl:sticky xl:top-0 xl:self-start">
         <ResultsPane run={run} provider={run.submitted?.provider || provider}
           onSave={doSave} onCancel={doCancel} onUseAsInput={useAsInput}
           onResume={resumable ? () => setRun((r) => ({ ...r, phase: 'polling', error: null })) : undefined}
@@ -675,7 +703,7 @@ export default function GeneratePage() {
 
       <UpscaleDialog open={!!upscaleFor} sourceUrl={upscaleFor} onClose={() => setUpscaleFor(null)} />
 
-      <LoraDialog open={loraOpen} onClose={() => setLoraOpen(false)} model={selected}
+      <LoraDialog open={loraOpen} onClose={() => setLoraOpen(false)} model={selected} loraParam={loraTarget?.name ?? null}
         onInsert={addLora} />
     </div>
   )

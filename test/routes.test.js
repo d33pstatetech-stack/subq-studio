@@ -5,6 +5,7 @@ import { applyMigrations, createCtx, createEnv, req, withFetch } from './helpers
 import { extractMuapiOutputs } from '../src/lib/providers/muapi.js';
 import { replicate } from '../src/lib/providers/replicate.js';
 import { mediaInputParams } from '../src/lib/params.js';
+import { putStream, readJson } from '../src/lib/http.js';
 import { listMigrations, planMigrations, runMigrations } from '../scripts/migrate.mjs';
 
 function openEnv(overrides = {}) {
@@ -535,4 +536,104 @@ test('the migration runner applies every numbered file once and reports drift', 
   const second = await runMigrations(io);
   assert.deepEqual(second.applied, []);
   assert.deepEqual(second.skipped, ['0001_init.sql', '0002_cost_and_sync_state.sql', '0003_aznten_library.sql', '0004_scheduled_archival.sql']);
+});
+
+/* -- storage streaming, enhancer keys, guards ------------------------- */
+
+test('a streamed upload larger than one R2 part lands byte-for-byte without buffering', async () => {
+  const env = openEnv();
+  const size = 9 * 1024 * 1024;
+  const all = new Uint8Array(size);
+  for (let i = 0; i < size; i++) all[i] = i % 251;
+  let bytes = all;
+  let closed = false;
+  const body = new ReadableStream({
+    pull(controller) {
+      if (closed) { controller.close(); return; }
+      if (!bytes.length) { closed = true; controller.close(); return; }
+      controller.enqueue(bytes.subarray(0, 4 * 1024 * 1024)); bytes = bytes.subarray(4 * 1024 * 1024);
+    },
+  });
+  const res = await call(env, '/api/storage/upload?key=clip.mp4', {
+    method: 'POST', headers: { 'Content-Type': 'video/mp4' }, body, duplex: 'half',
+  });
+  assert.equal(res.status, 200);
+  const saved = await res.json();
+  assert.equal(saved.key, 'uploads/clip.mp4');
+  assert.equal(saved.size, size);
+  const object = await env.MEDIA.get('uploads/clip.mp4');
+  const read = new Uint8Array(await object.arrayBuffer());
+  assert.equal(read.length, size);
+  for (let i = 0; i < size; i += 9973) assert.equal(read[i], i % 251);
+});
+
+test('putStream stops an oversized stream, reports 413 and leaves no object', async () => {
+  const env = openEnv();
+  const chunk = new Uint8Array(512).fill(7);
+  let sent = 0;
+  const source = new ReadableStream({
+    pull(controller) { if (sent++ < 20) controller.enqueue(chunk); else controller.close(); },
+  });
+  await assert.rejects(
+    () => putStream(env.MEDIA, 'uploads/too-big.png', source, 0, 2048, { httpMetadata: { contentType: 'image/png' } }),
+    (err) => err.status === 413 && /file too large/.test(err.message),
+  );
+  assert.equal(await env.MEDIA.head('uploads/too-big.png'), null);
+});
+
+test('an object over the ingest cap is exposed by presigned URL, never by provider upload', async () => {
+  const env = openEnv({
+    MUAPI_API_KEY: 'test-key', R2_ACCOUNT_ID: 'acct', R2_ACCESS_KEY_ID: 'ak', R2_SECRET_ACCESS_KEY: 'sk',
+  });
+  await env.MEDIA.put('uploads/big.mp4', new Uint8Array(26 * 1024 * 1024), { httpMetadata: { contentType: 'video/mp4' } });
+  const restore = withFetch(async (url) => { throw new Error('the provider must not be called: ' + url); });
+  try {
+    const res = await call(env, '/api/storage/resolve', postJson({ key: 'uploads/big.mp4', provider: 'muapi' }));
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.via, 'presigned-url');
+    assert.match(body.url, /^https:\/\/acct\.r2\.cloudflarestorage\.com\/subq-studio-assets\/uploads\/big\.mp4\?/);
+  } finally { restore(); }
+});
+
+test('readJson caps bytes, so a short multi-byte body cannot exceed the limit', async () => {
+  const request = (text) => req('/api/generate', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: text });
+  // 16 characters that are 32 bytes as UTF-8: under a naive length check, over the byte cap.
+  await assert.rejects(() => readJson(request('\u{1F600}'.repeat(16)), 20), (err) => err.status === 413);
+  assert.deepEqual(await readJson(request('{"a":1}'), 20), { a: 1 });
+});
+
+test('the enhancer chain keeps each stored key with its own row after a reorder or a delete', async () => {
+  const env = openEnv();
+  const save = (providers) => call(env, '/api/llm-config', { ...postJson({ config: { providers } }), method: 'PUT' });
+  const first = await save([
+    { provider: 'a', baseUrl: 'https://a.example/v1', model: 'a-model', apiKey: 'key-a' },
+    { provider: 'b', baseUrl: 'https://b.example/v1', model: 'b-model', apiKey: 'key-b' },
+    { provider: 'c', baseUrl: 'https://c.example/v1', model: 'c-model', apiKey: 'key-c' },
+  ]);
+  assert.equal(first.status, 200);
+
+  // Reordered by a client that reports where each row came from.
+  const reordered = await save([
+    { provider: 'c', baseUrl: 'https://c.example/v1', model: 'c-model', apiKey: '***', apiKeyFrom: 2 },
+    { provider: 'a', baseUrl: 'https://a.example/v1', model: 'a-model', apiKey: '***', apiKeyFrom: 0 },
+    { provider: 'b', baseUrl: 'https://b.example/v1', model: 'b-model', apiKey: '***', apiKeyFrom: 1 },
+  ]);
+  assert.equal(reordered.status, 200);
+  let stored = JSON.parse((await env.DB.prepare('SELECT json FROM llm_config WHERE id=1').first()).json);
+  assert.deepEqual(stored.providers.map((p) => p.apiKey), ['key-c', 'key-a', 'key-b']);
+
+  // An older client sends no reference at all: the identical base URL + model still wins.
+  await save([
+    { provider: 'b', baseUrl: 'https://b.example/v1', model: 'b-model', apiKey: '***' },
+    { provider: 'c', baseUrl: 'https://c.example/v1', model: 'c-model', apiKey: '***' },
+  ]);
+  stored = JSON.parse((await env.DB.prepare('SELECT json FROM llm_config WHERE id=1').first()).json);
+  assert.deepEqual(stored.providers.map((p) => [p.model, p.apiKey]), [['b-model', 'key-b'], ['c-model', 'key-c']]);
+});
+
+test('missing rows answer 404 instead of a silent success', async () => {
+  const env = openEnv();
+  assert.equal((await call(env, '/api/history/runs/9999', { ...postJson({ notes: 'x' }), method: 'PATCH' })).status, 404);
+  assert.equal((await call(env, '/api/loras/custom/9999', { method: 'DELETE' })).status, 404);
 });

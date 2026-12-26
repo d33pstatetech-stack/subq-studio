@@ -13,8 +13,9 @@ export function fmtBytes(n: number | null | undefined): string {
 const moneyFormatters = new Map<string, Intl.NumberFormat>()
 
 /**
- * Money, always with its currency: `$0.03`, `€1.50`, `12.00 credits` when the
- * provider reports a unit that is not an ISO currency code.
+ * Money, always with its currency: `$0.03`, `$0.0231`, `€1.50`, `12.00 credits`
+ * when the provider reports a unit that is not an ISO currency code. Sub-unit
+ * amounts keep up to four decimals, trimmed (never a bare `$0.0250`).
  */
 export function fmtMoney(n: number | null | undefined, currency = 'USD'): string {
   if (n == null || !Number.isFinite(Number(n))) return '—'
@@ -25,13 +26,13 @@ export function fmtMoney(n: number | null | undefined, currency = 'USD'): string
     const key = `${code}:${digits}`
     let fmt = moneyFormatters.get(key)
     if (!fmt) {
-      fmt = new Intl.NumberFormat(undefined, { style: 'currency', currency: code, minimumFractionDigits: digits, maximumFractionDigits: digits })
+      fmt = new Intl.NumberFormat(undefined, { style: 'currency', currency: code, minimumFractionDigits: 2, maximumFractionDigits: digits })
       moneyFormatters.set(key, fmt)
     }
     return fmt.format(v)
   } catch {
     // Not an ISO 4217 code (provider credits, an empty string, …): keep the unit visible.
-    return `${v.toLocaleString(undefined, { minimumFractionDigits: 0, maximumFractionDigits: digits })} ${code}`
+    return `${v.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: digits })} ${code}`
   }
 }
 
@@ -60,10 +61,6 @@ export function parseJson<T>(s: string | null | undefined, fallback: T): T {
     const v = JSON.parse(s || '')
     return (v ?? fallback) as T
   } catch { return fallback }
-}
-
-export function clamp(n: number, lo: number, hi: number): number {
-  return Math.min(Math.max(n, lo), hi)
 }
 
 export function titleCase(s: string): string {
@@ -96,6 +93,12 @@ const EXT_KIND: Record<string, MediaKind> = {
   mp3: 'audio', wav: 'audio', ogg: 'audio', oga: 'audio', m4a: 'audio', flac: 'audio', aac: 'audio', opus: 'audio',
 }
 
+/** The app's authenticated preview URL carries its filename in the object key. */
+export function storageKeyFromUrl(url: string): string | null {
+  const prefix = '/api/storage/file?';
+  return url.startsWith(prefix) ? new URLSearchParams(url.slice(prefix.length)).get('key') : null;
+}
+
 /**
  * The one media classifier for the whole client: the extension decides, and
  * the path's own words are only consulted when there is no extension at all
@@ -103,12 +106,6 @@ const EXT_KIND: Record<string, MediaKind> = {
  * An explicit content-type `hint` (a provider's `contentType`, a data URI's
  * media type) always wins.
  */
-/** The app's authenticated preview URL carries its filename in the object key. */
-export function storageKeyFromUrl(url: string): string | null {
-  const prefix = '/api/storage/file?';
-  return url.startsWith(prefix) ? new URLSearchParams(url.slice(prefix.length)).get('key') : null;
-}
-
 export function mediaKind(url: string, hint?: string | null): MediaKind {
   const raw = String(url ?? '').trim()
   if (!raw) return 'file'

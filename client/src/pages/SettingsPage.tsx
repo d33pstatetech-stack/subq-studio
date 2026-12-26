@@ -27,6 +27,8 @@ export default function SettingsPage() {
   const { toast } = useToast()
   const confirm = useConfirm()
   const [config, setConfig] = useState<LlmConfig | null>(null)
+  /** Per row: its position in the stored chain (-1 for a row added here). */
+  const [origin, setOrigin] = useState<number[]>([])
   const [savedJson, setSavedJson] = useState('')
   const [health, setHealth] = useState<any>(null)
   const [saving, setSaving] = useState(false)
@@ -36,7 +38,12 @@ export default function SettingsPage() {
 
   const load = useCallback(() => {
     fetchLlmConfig()
-      .then((r) => { setConfig(r.config); setSavedJson(JSON.stringify(r.config)); setTestResults({}) })
+      .then((r) => {
+        setConfig(r.config)
+        setOrigin(r.config.providers.map((_, i) => i))
+        setSavedJson(JSON.stringify(r.config))
+        setTestResults({})
+      })
       .catch((e) => toast('Could not load LLM config', 'error', e.message))
     fetchHealth().then(setHealth).catch(() => {})
   }, [toast])
@@ -60,13 +67,19 @@ export default function SettingsPage() {
     setConfig((c) => c && { ...c, providers: c.providers.map((p, j) => (j === i ? { ...p, ...patch } : p)) })
   }
   function move(i: number, dir: -1 | 1) {
+    const j = i + dir
     setConfig((c) => {
-      if (!c) return c
-      const j = i + dir
-      if (j < 0 || j >= c.providers.length) return c
+      if (!c || j < 0 || j >= c.providers.length) return c
       const providers = [...c.providers]
       ;[providers[i], providers[j]] = [providers[j], providers[i]]
       return { ...c, providers }
+    })
+    // The stored keys follow their rows, not their positions.
+    setOrigin((o) => {
+      if (j < 0 || j >= o.length) return o
+      const next = [...o]
+      ;[next[i], next[j]] = [next[j], next[i]]
+      return next
     })
   }
   function add() {
@@ -75,6 +88,7 @@ export default function SettingsPage() {
       ...c,
       providers: [...c.providers, { provider: preset.provider, apiKeyEnv: preset.apiKeyEnv, baseUrl: preset.baseUrl, model: '', apiKey: '' }],
     })
+    setOrigin((o) => [...o, -1])
   }
   async function remove(i: number) {
     if (!config) return
@@ -88,13 +102,17 @@ export default function SettingsPage() {
     })
     if (!ok) return
     setConfig((c) => c && c.providers.length > 1 ? { ...c, providers: c.providers.filter((_, j) => j !== i) } : c)
+    setOrigin((o) => o.filter((_, j) => j !== i))
   }
   async function save() {
     if (!config || hasIssues) return
     setSaving(true)
     try {
-      const r = await saveLlmConfig(config)
+      // An untouched key travels as `***` plus the row it came from.
+      const providers = config.providers.map((p, i) => (p.apiKey === '***' && origin[i] >= 0 ? { ...p, apiKeyFrom: origin[i] } : p))
+      const r = await saveLlmConfig({ providers })
       setConfig(r.config)
+      setOrigin(r.config.providers.map((_, i) => i))
       setSavedJson(JSON.stringify(r.config))
       toast('Enhancer chain saved', 'success', `${r.config.providers.length} provider${r.config.providers.length > 1 ? 's' : ''}`)
     } catch (e) {
@@ -107,7 +125,8 @@ export default function SettingsPage() {
     if (!config) return
     setTesting(i)
     try {
-      const r = await testLlmProvider(i, config.providers[i])
+      const provider = config.providers[i]
+      const r = await testLlmProvider(i, origin[i] >= 0 ? { ...provider, apiKeyFrom: origin[i] } : provider)
       setTestResults((m) => ({ ...m, [i]: r }))
       if (r.ok) toast('Provider answered', 'success', `${r.actualModel || r.model} · ${r.latency_ms ?? '?'} ms`)
       else toast('Provider test failed', 'error', r.error || 'No response')

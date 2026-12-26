@@ -179,8 +179,9 @@ export async function handleHistory(request, env, path, url) {
       const b = await readJson(request);
       if (!b) return json({ error: 'Invalid JSON' }, 400);
       try {
-        await env.DB.prepare("UPDATE runs SET notes = ?, updated_at = datetime('now') WHERE id = ?")
+        const result = await env.DB.prepare("UPDATE runs SET notes = ?, updated_at = datetime('now') WHERE id = ?")
           .bind(String(b.notes || '').slice(0, 2000), Number(m[1])).run();
+        if ((result.meta.changes || 0) === 0) return json({ error: 'Run not found' }, 404);
         return json({ ok: true });
       } catch (e) { return json({ error: e.message }, 500); }
     }

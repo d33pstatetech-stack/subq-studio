@@ -12,6 +12,12 @@
  * closes mid-item the item resumes on the next load — at the first stage that
  * has not produced an output yet, polling the job that was already submitted
  * rather than paying for it twice.
+ *
+ * Why a cross-tab lock: the queue lives in localStorage, so every open tab
+ * sees the same pending items. Without a lock each tab would submit the same
+ * stage and pay for it twice. A Web Lock makes exactly one tab the runner;
+ * the others wait for it and take over (polling the persisted job id, never
+ * re-submitting) if the runner's tab is closed.
  */
 import { useSyncExternalStore } from 'react'
 import { cancelPrediction, generate, pollPrediction, saveOutputs } from './api'
@@ -19,6 +25,9 @@ import { isAbortError, pollUntil } from './hooks'
 import type { Prediction, ProviderId, QueueItem, QueueStage, QueueStatus } from './types'
 
 const STORAGE_KEY = 'studio.queue.v1'
+const LOCK_NAME = 'studio.queue.pump'
+/** One live store per page: a hot reload or a re-imported module must not stack listeners. */
+const ACTIVE_KEY = Symbol.for('studio.queue.active')
 
 export type QueueEvent =
   | { type: 'stage-done'; item: QueueItem; stage: number }
@@ -61,10 +70,13 @@ function normalize(raw: Partial<QueueItem> | null | undefined): QueueItem | null
     finalUrl: typeof raw.finalUrl === 'string' && raw.finalUrl ? raw.finalUrl : null,
     error: typeof raw.error === 'string' && raw.error ? raw.error : null,
     createdAt: Number(raw.createdAt) || Date.now(),
+    // Filled in by load() for an item another tab is running.
+    remote: false,
   }
 }
 
-function load(): QueueItem[] {
+/** The persisted queue, or null when storage cannot be read (private mode, a quota error). */
+function readStored(): QueueItem[] | null {
   try {
     const raw = localStorage.getItem(STORAGE_KEY)
     const parsed = raw ? JSON.parse(raw) : []
@@ -74,12 +86,17 @@ function load(): QueueItem[] {
       .filter((i): i is QueueItem => !!i)
       // A reload cannot resume a poll loop that no longer exists, but the work
       // already done must not be paid for twice: the stage pointer, the
-      // per-stage outputs and the in-flight job id all survive.
-      .map((i) => (i.status === 'running' ? { ...i, status: 'pending' as const } : i))
-  } catch { return [] }
+      // per-stage outputs and the in-flight job id all survive. `remote`
+      // marks a job another tab (or a closed tab) is still running.
+      .map((i) => (i.status === 'running' ? { ...i, status: 'pending' as const, remote: true } : i))
+  } catch { return null }
 }
 
-class QueueStore {
+function load(): QueueItem[] {
+  return readStored() ?? []
+}
+
+export class QueueStore {
   private items: QueueItem[] = load()
   private listeners = new Set<Listener>()
   private events = new Set<(e: QueueEvent) => void>()
@@ -87,6 +104,24 @@ class QueueStore {
   private current: { itemId: string; provider: ProviderId; requestId: string } | null = null
   private canceled = new Set<string>()
   private controllers = new Map<string, AbortController>()
+
+  /**
+   * @param isolated  a second store in the same page (a test simulating a
+   *                  second tab): leave any existing store's listeners alone.
+   */
+  constructor({ isolated = false }: { isolated?: boolean } = {}) {
+    const holder = globalThis as unknown as Record<symbol, { dispose?: () => void } | undefined>
+    if (!isolated) {
+      holder[ACTIVE_KEY]?.dispose?.()
+      holder[ACTIVE_KEY] = this
+    }
+    if (typeof window !== 'undefined') window.addEventListener('storage', this.onStorage)
+  }
+
+  /** Drop the cross-tab listener (a newer store instance replaces this one). */
+  dispose() {
+    if (typeof window !== 'undefined') window.removeEventListener('storage', this.onStorage)
+  }
 
   subscribe = (fn: Listener) => {
     this.listeners.add(fn)
@@ -108,8 +143,9 @@ class QueueStore {
     try { localStorage.setItem(STORAGE_KEY, JSON.stringify(this.items)) } catch { /* quota */ }
   }
 
-  private notify() {
-    this.persist()
+  /** `persist: false` is for state adopted from another tab: writing it back would echo forever. */
+  private notify(persist = true) {
+    if (persist) this.persist()
     for (const fn of this.listeners) { try { fn() } catch { /* ignore */ } }
   }
 
@@ -122,13 +158,45 @@ class QueueStore {
     return this.items.find((i) => i.id === id)
   }
 
+  /**
+   * Adopt another tab's persisted state.
+   * The item this tab is running keeps its local copy unless the other tab
+   * cancelled or removed it, in which case the run is aborted and its
+   * provider job cancelled.
+   */
+  private onStorage = (event: StorageEvent) => {
+    if (event.key !== null && event.key !== STORAGE_KEY) return
+    const stored = readStored()
+    if (!stored) return // storage went away: keep what this tab is doing
+    const ownId = this.current?.itemId ?? null
+    if (!ownId) {
+      this.adopt(stored)
+    } else {
+      const theirs = stored.find((i) => i.id === ownId)
+      const mine = this.items.find((i) => i.id === ownId)
+      if (!theirs || theirs.status === 'canceled') {
+        this.adopt(stored)
+        this.controllers.get(ownId)?.abort()
+      } else {
+        this.adopt(mine ? stored.map((i) => (i.id === ownId ? mine : i)) : stored)
+      }
+    }
+    void this.pump()
+  }
+
+  /** Take state that came from storage without writing it back. */
+  private adopt(stored: QueueItem[]) {
+    this.items = stored
+    this.notify(false)
+  }
+
   enqueue(sourceUrl: string, stages: QueueStage[]): QueueItem {
     const item: QueueItem = {
       id: `q_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
       sourceUrl, stages: stages.map((s) => ({ ...s, params: { ...s.params } })),
       status: 'pending', stageIndex: 0, completedStages: 0, stageOutputs: [],
       stageStatus: null, requestId: null,
-      outputs: [], r2Keys: [], finalUrl: null, error: null, createdAt: Date.now(),
+      outputs: [], r2Keys: [], finalUrl: null, error: null, createdAt: Date.now(), remote: false,
     }
     this.items = [item, ...this.items]
     this.notify()
@@ -146,14 +214,10 @@ class QueueStore {
     if (!item) return
     this.canceled.add(id)
     const controller = this.controllers.get(id)
-    if (!controller) {
-      this.update(id, { status: 'canceled', stageStatus: null, requestId: null })
-      return
-    }
-    if (this.current?.itemId === id) {
-      void cancelPrediction(this.current.provider, this.current.requestId).catch(() => {})
-    }
-    controller.abort()
+    if (controller) { controller.abort(); return }
+    // Not running here: either queued, or running in another tab, which sees
+    // the persisted cancellation and aborts (and cancels the provider job).
+    this.update(id, { status: 'canceled', stageStatus: null, requestId: null, remote: false })
   }
 
   /** Resume at the first incomplete stage — never re-submit a stage that succeeded. */
@@ -161,12 +225,13 @@ class QueueStore {
     const item = this.live(id)
     if (!item || item.status === 'pending' || item.status === 'running' || this.controllers.has(id)) return
     this.canceled.delete(id)
-    this.update(id, { status: 'pending', error: null, stageStatus: null })
+    this.update(id, { status: 'pending', error: null, stageStatus: null, remote: false })
     void this.pump()
   }
 
   remove(id: string) {
-    if (this.controllers.has(id) || this.live(id)?.status === 'running') return
+    const item = this.live(id)
+    if (this.controllers.has(id) || item?.status === 'running' || item?.remote) return
     this.items = this.items.filter((i) => i.id !== id)
     this.notify()
   }
@@ -176,23 +241,62 @@ class QueueStore {
     this.notify()
   }
 
+  /** Hold the cross-tab lock for the whole pump; wait for it instead of racing. */
+  private async withLock<T>(work: () => Promise<T>): Promise<T | undefined> {
+    const locks = typeof navigator !== 'undefined' ? navigator.locks : undefined
+    if (!locks || typeof locks.request !== 'function') return work()
+    try {
+      return await locks.request(LOCK_NAME, work)
+    } catch (error) {
+      // A lock manager that refuses the request (restricted context) must not
+      // stop the queue: fall back to running this tab's work unlocked.
+      const name = (error as { name?: string } | null)?.name
+      if (name === 'SecurityError' || name === 'NotSupportedError') return work()
+      throw error
+    }
+  }
+
+  /** Everything pending, oldest first, while this tab holds the lock. */
+  private async drain() {
+    // Other tabs may have finished, cancelled or queued work while this one
+    // waited: decide from the persisted state, now that nobody else can be
+    // writing it.
+    const stored = readStored()
+    if (stored) this.adopt(stored)
+    for (;;) {
+      // Every pending item is fair game for the lock holder, including one
+      // loaded as `remote`: the lock is what decides who runs it.
+      const item = this.items.find((i) => i.status === 'pending')
+      if (!item) break
+      await this.runItem(item)
+    }
+  }
+
   private async pump() {
     if (this.running) return
     this.running = true
     try {
-      for (;;) {
-        const item = this.items.find((i) => i.status === 'pending')
-        if (!item) break
-        await this.runItem(item)
-      }
+      await this.withLock(() => this.drain())
     } finally {
       this.running = false
     }
   }
 
+  /** True when this run was cancelled here or withdrawn by another tab. */
+  private withdrawn(id: string): boolean {
+    const item = this.live(id)
+    return this.canceled.has(id) || !item || item.status === 'canceled'
+  }
+
+  private async cancelUpstream(id: string) {
+    const cur = this.current
+    if (!cur || cur.itemId !== id || !cur.requestId) return
+    try { await cancelPrediction(cur.provider, cur.requestId) } catch { /* the job may already be gone */ }
+  }
+
   private async runItem(snapshot: QueueItem) {
     const id = snapshot.id
-    this.update(id, { status: 'running', error: null })
+    this.update(id, { status: 'running', error: null, remote: false })
     const controller = new AbortController()
     this.controllers.set(id, controller)
     try {
@@ -202,49 +306,55 @@ class QueueStore {
         if (item.completedStages >= item.stages.length) break
         const s = item.completedStages
         const stage = item.stages[s]
-        if (this.canceled.has(id)) throw new Canceled()
+        if (this.withdrawn(id)) throw new Canceled()
 
         const inputUrl = s === 0 ? item.sourceUrl : (item.stageOutputs[s - 1]?.[0] || '')
         if (!inputUrl) throw new Error(`Stage ${s + 1} has no input asset to work on`)
 
-        // A stage that was already submitted (a reload, or a resumed item) is
-        // polled, not re-submitted.
+        // A stage that was already submitted (a reload, a resumed item, or a
+        // hand-over from another tab) is polled, not re-submitted.
         let requestId = item.requestId && item.stageIndex === s ? item.requestId : null
         if (requestId) {
           this.update(id, { stageIndex: s, stageStatus: 'polling' })
         } else {
           this.update(id, { stageIndex: s, stageStatus: 'submitting', requestId: null })
+          // The previous stage's job is finished: it must not be the one a
+          // cancellation reaches for while this stage is still being submitted.
+          this.current = null
           const submitted = await generate({
             provider: stage.provider, modelId: stage.modelId,
             params: { ...stage.params, [stage.inputParam]: inputUrl },
             prompt: stage.prompt,
           })
+          if (this.withdrawn(id)) {
+            if (submitted.requestId) await cancelPrediction(stage.provider, submitted.requestId).catch(() => {})
+            throw new Canceled()
+          }
           if (!submitted.requestId) throw new Error('Provider returned no job id')
           requestId = submitted.requestId
           this.update(id, { stageStatus: 'polling', requestId })
         }
         this.current = { itemId: id, provider: stage.provider, requestId }
 
-        if (this.canceled.has(id)) {
-          await cancelPrediction(stage.provider, requestId).catch(() => {})
-          throw new Canceled()
-        }
+        if (this.withdrawn(id)) throw new Canceled()
 
         const outputs = await this.pollStage(stage, requestId, controller.signal, s)
         if (!outputs.length) throw new Error(`Stage ${s + 1} returned no output`)
+        if (this.withdrawn(id)) throw new Canceled()
 
-        const stageOutputs = [...item.stageOutputs]
+        const live = this.live(id) || item
+        const stageOutputs = [...live.stageOutputs]
         stageOutputs[s] = outputs
         this.update(id, {
           completedStages: s + 1,
-          stageIndex: Math.min(s + 1, item.stages.length - 1),
+          stageIndex: Math.min(s + 1, live.stages.length - 1),
           stageOutputs,
           outputs: stageOutputs.flat(),
-          requestId: s + 1 === item.stages.length ? requestId : null,
+          requestId: s + 1 === live.stages.length ? requestId : null,
           stageStatus: null,
         })
-        const live = this.live(id)
-        if (live) this.emitEvent({ type: 'stage-done', item: live, stage: s })
+        const after = this.live(id)
+        if (after) this.emitEvent({ type: 'stage-done', item: after, stage: s })
       }
 
       // Archive the final output; best-effort, the URL is kept either way.
@@ -259,18 +369,20 @@ class QueueStore {
           r2Keys = saved.saved.map((x) => x.key)
         } catch { /* keep the URL */ }
       }
+      if (this.withdrawn(id)) throw new Canceled()
       this.update(id, {
         status: 'done', outputs: finished.stageOutputs.flat(), r2Keys, finalUrl,
-        stageStatus: null, requestId: null, error: null,
+        stageStatus: null, requestId: null, error: null, remote: false,
       })
       const done = this.live(id)
       if (done) this.emitEvent({ type: 'done', item: done })
     } catch (e) {
       if (e instanceof Canceled || isAbortError(e)) {
-        this.update(id, { status: 'canceled', stageStatus: null, requestId: null })
+        await this.cancelUpstream(id)
+        this.update(id, { status: 'canceled', stageStatus: null, requestId: null, remote: false })
       } else {
         const error = (e as Error).message || 'Pipeline failed'
-        this.update(id, { status: 'error', stageStatus: null, error,
+        this.update(id, { status: 'error', stageStatus: null, error, remote: false,
           ...(e instanceof TerminalStageError ? { requestId: null } : {}),
         })
         const live = this.live(id)
@@ -314,7 +426,7 @@ export function useQueue(): QueueItem[] {
 export function queueCounts(items: QueueItem[]) {
   return {
     pending: items.filter((i) => i.status === 'pending').length,
-    running: items.filter((i) => i.status === 'running').length,
+    running: items.filter((i) => i.status === 'running' || i.remote).length,
     done: items.filter((i) => i.status === 'done').length,
     error: items.filter((i) => i.status === 'error').length,
     canceled: items.filter((i) => i.status === 'canceled').length,

@@ -62,7 +62,12 @@ function finish(res, request, env) {
 
 export default {
   async scheduled(_event, env) {
-    await reconcileRuns(env);
+    // A cron invocation has nobody to answer: a D1 outage must log, not reject.
+    try {
+      await reconcileRuns(env);
+    } catch (err) {
+      console.error('scheduled reconciliation failed', err);
+    }
   },
 
   async fetch(request, env, ctx) {

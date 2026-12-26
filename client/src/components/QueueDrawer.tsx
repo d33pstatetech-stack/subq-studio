@@ -48,46 +48,50 @@ export default function QueueDrawer({ open, onClose }: { open: boolean; onClose:
       ) : (
         <ul className="flex flex-col gap-2">
           {items.map((it) => {
-            const st = STATUS[it.status]
-            const active = it.status === 'running' || it.status === 'pending'
+            // `remote` is a job this tab loaded from storage and another tab is
+            // still driving: it is running, wherever it is being run from.
+            const status = it.remote && it.status === 'pending' ? 'running' : it.status
+            const st = STATUS[status]
+            const active = status === 'running' || status === 'pending'
             const done = Math.min(it.completedStages ?? 0, it.stages.length)
             const cost = queueCost(it)
             // The archived copy is durable; the provider URL expires.
             const display = it.r2Keys[0] ? storageFileUrl(it.r2Keys[0]) : it.finalUrl
             return (
               <li key={it.id} className="rounded-xl border border-line bg-s2 p-2.5">
-                <div className="flex items-center gap-2">
+                <div className="flex items-start gap-2">
                   {mediaKind(it.sourceUrl) === 'image'
                     ? <img src={it.sourceUrl} alt="" className="size-10 shrink-0 rounded-lg border border-line object-cover" />
                     : <span className="grid size-10 shrink-0 place-items-center rounded-lg border border-line bg-s3 text-t3"><Icon name="file" size={14} /></span>}
                   <div className="min-w-0 flex-1">
-                    <p className="flex flex-wrap items-center gap-1.5 text-fine font-semibold text-t1">
+                    {/* Model names wrap in full: a truncated stage name is not a label a person can act on. */}
+                    <ul className="flex flex-col gap-1 text-fine text-t1">
                       {it.stages.map((s, i) => (
-                        <span key={i} className={cn('inline-flex items-center gap-1', it.status === 'running' && i === done ? 'text-accent-soft' : i < done || it.status === 'done' ? 'text-t2' : 'text-t3')}>
-                          {i > 0 ? <Icon name="chevronRight" size={11} className="text-t3" /> : null}
+                        <li key={i} className={cn('flex flex-wrap items-center gap-1.5', status === 'running' && i === done ? 'text-accent-soft' : i < done || status === 'done' ? 'text-t2' : 'text-t3')}>
+                          <span className="text-micro text-t3 tabular-nums">{i + 1}</span>
                           <ProviderBadge provider={s.provider} className="!py-0" />
-                          <span className="max-w-28 truncate">{s.modelName}</span>
-                        </span>
+                          <span className="min-w-0 flex-1 wrap-anywhere font-semibold">{s.modelName}</span>
+                        </li>
                       ))}
-                    </p>
-                    <p className="mt-0.5 truncate text-micro text-t3">
-                      {it.status === 'running'
+                    </ul>
+                    <p className="mt-1 wrap-anywhere text-micro text-t3">
+                      {status === 'running'
                         ? `stage ${Math.min(done + 1, it.stages.length)}/${it.stages.length} · ${it.stageStatus || 'working'}${it.requestId ? ` · ${it.requestId.slice(0, 14)}` : ''}`
-                        : it.error || (it.status === 'done'
+                        : it.error || (status === 'done'
                           ? `finished ${fmtRelative(new Date(it.createdAt).toISOString())}${cost ? ` · ${fmtMoney(cost.cost, cost.currency)}` : ''}`
                           : fmtRelative(new Date(it.createdAt).toISOString()))}
                     </p>
                   </div>
-                  <Badge tone={st.tone}>{st.label}</Badge>
+                  <Badge tone={st.tone} className="shrink-0">{st.label}</Badge>
                   {active ? <IconButton icon="stop" label={`Cancel ${it.stages[0]?.modelName || 'pipeline'}`} onClick={() => queue.cancel(it.id)} />
-                    : it.status === 'error' || it.status === 'canceled' ? <IconButton icon="refresh" label="Retry from the failed stage" onClick={() => queue.retry(it.id)} />
+                    : status === 'error' || status === 'canceled' ? <IconButton icon="refresh" label="Retry from the failed stage" onClick={() => queue.retry(it.id)} />
                     : <IconButton icon="x" label="Remove from queue" onClick={() => queue.remove(it.id)} />}
                 </div>
-                {it.status === 'running' ? (
+                {status === 'running' ? (
                   <Progress className="mt-2" label="Stage progress"
                     value={((done + (it.stageStatus === 'polling' ? 0.5 : 0.1)) / it.stages.length) * 100} />
                 ) : null}
-                {it.status === 'done' && display ? (
+                {status === 'done' && display ? (
                   <div className="mt-2 flex items-center gap-2">
                     {mediaKind(display) === 'image'
                       ? <img src={display} alt="" className="h-16 rounded-lg border border-line object-cover" />

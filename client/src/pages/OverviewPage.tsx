@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react'
-import { fetchBalances, fetchHealth, fetchOverview, fetchStats, setManualBalance } from '../lib/api'
+import { fetchBalances, fetchHealth, fetchOverview, setManualBalance } from '../lib/api'
 import type { Balance, Overview, RunStats } from '../lib/types'
 import { Badge, Banner, Button, Field, Input, Modal, PageHeader, ProviderBadge, Skeleton, useToast } from '../ui/primitives'
 import Icon from '../ui/Icon'
@@ -9,20 +9,20 @@ export default function OverviewPage({ onNavigate }: { onNavigate: (page: string
   const { toast } = useToast()
   const [overview, setOverview] = useState<Overview | null>(null)
   const [balances, setBalances] = useState<Record<string, Balance>>({})
-  const [stats, setStats] = useState<RunStats | null>(null)
   const [health, setHealth] = useState<any>(null)
   const [loading, setLoading] = useState(true)
   const [refreshing, setRefreshing] = useState(false)
   const [manualFor, setManualFor] = useState<string | null>(null)
   const [manualValue, setManualValue] = useState('')
   const [manualError, setManualError] = useState<string | null>(null)
+  // /api/overview already carries the shared aggregates: one request, not two.
+  const stats: RunStats | null = overview?.stats ?? null
 
   const load = useCallback((refresh = false) => {
     if (refresh) setRefreshing(true); else setLoading(true)
     Promise.all([
       fetchOverview().then(setOverview).catch(() => setOverview(null)),
       fetchBalances(refresh).then((r) => setBalances(r.balances)).catch(() => setBalances({})),
-      fetchStats().then(setStats).catch(() => setStats(null)),
       fetchHealth().then(setHealth).catch(() => setHealth(null)),
     ]).finally(() => { setLoading(false); setRefreshing(false) })
   }, [])
@@ -44,13 +44,15 @@ export default function OverviewPage({ onNavigate }: { onNavigate: (page: string
     }
   }
 
+  // A partial payload (an older Worker, a truncated response) must not blank the page.
+  const count = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v.toLocaleString() : '—')
   const tiles: { k: string; v: string; go?: string }[] = [
-    { k: 'Runs', v: stats ? stats.runs.toLocaleString() : '—', go: 'history' },
-    { k: 'Archived files', v: stats ? stats.with_r2.toLocaleString() : '—', go: 'files' },
-    { k: 'Enhancements', v: stats ? stats.enhancements.toLocaleString() : '—', go: 'history' },
-    { k: 'LoRAs', v: stats?.loras != null ? stats.loras.toLocaleString() : '—', go: 'loras' },
-    { k: 'Avg rating', v: stats?.avg_rating != null ? stats.avg_rating.toFixed(2) : '—' },
-    { k: 'Recorded spend', v: stats?.spend?.total_usd != null ? fmtMoney(stats.spend.total_usd, 'USD') : '—' },
+    { k: 'Runs', v: count(stats?.runs), go: 'history' },
+    { k: 'Archived files', v: count(stats?.with_r2), go: 'files' },
+    { k: 'Enhancements', v: count(stats?.enhancements), go: 'history' },
+    { k: 'LoRAs', v: count(stats?.loras), go: 'loras' },
+    { k: 'Avg rating', v: typeof stats?.avg_rating === 'number' ? stats.avg_rating.toFixed(2) : '—' },
+    { k: 'Recorded spend', v: typeof stats?.spend?.total_usd === 'number' ? fmtMoney(stats.spend.total_usd, 'USD') : '—' },
   ]
 
   return (

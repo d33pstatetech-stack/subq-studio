@@ -28,6 +28,7 @@ describe('pipeline queue', () => {
   beforeEach(() => {
     localStorage.clear()
     vi.resetModules()
+    delete (navigator as unknown as Record<string, unknown>).locks
   })
 
   it('runs stages in order, feeding each output into the next stage, and archives the result', async () => {
@@ -121,5 +122,95 @@ describe('pipeline queue', () => {
     await vi.waitFor(() => { expect(queue.getSnapshot()[0]?.stageStatus).toBe('polling') }, { timeout: 5000 })
     queue.cancel(item.id)
     await vi.waitFor(() => { expect(queue.getSnapshot()[0]?.status).toBe('canceled') }, { timeout: 5000 })
+  })
+
+  it('lets only one tab submit a pending stage while it holds the cross-tab lock', async () => {
+    // A minimal Web Locks stand-in: one holder at a time, the rest queue.
+    const held = new Set<string>()
+    const waiters: (() => void)[] = []
+    Object.defineProperty(navigator, 'locks', {
+      configurable: true,
+      value: {
+        async request(name: string, callback: (lock: { name: string }) => Promise<unknown>) {
+          while (held.has(name)) await new Promise<void>((resolve) => { waiters.push(resolve) })
+          held.add(name)
+          try { return await callback({ name }) } finally { held.delete(name); waiters.shift()?.() }
+        },
+      },
+    })
+    const submits: string[] = []
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input)
+      const json = (o: unknown) => new Response(JSON.stringify(o), { status: 200, headers: { 'Content-Type': 'application/json' } })
+      if (url === '/api/generate') { submits.push(url); return json({ requestId: 'job-x' }) }
+      if (url === '/api/predictions/muapi/job-x') return json({ status: 'processing', outputs: [] })
+      if (url.includes('/cancel')) return json({ ok: true, status: 'canceled' })
+      return json({})
+    }))
+
+    const { QueueStore } = await import('../lib/queue')
+    const tabA = new QueueStore({ isolated: true })
+    tabA.enqueue('https://cdn/src.png', [{ provider: 'muapi', modelId: 'up-a', modelName: 'Up A', inputParam: 'image_url', params: {} }])
+    await vi.waitFor(() => { expect(tabA.getSnapshot()[0]?.stageStatus).toBe('polling') }, { timeout: 5000 })
+
+    // A second tab opens on the same persisted queue and resumes.
+    const tabB = new QueueStore({ isolated: true })
+    expect(tabB.getSnapshot()[0]).toMatchObject({ status: 'pending', remote: true, requestId: 'job-x' })
+    tabB.resume()
+    await new Promise((resolve) => setTimeout(resolve, 150))
+    expect(submits).toHaveLength(1)
+
+    // The runner cancels; the waiting tab takes the lock, reads the persisted
+    // cancellation and never submits the stage a second time.
+    tabA.cancel(tabA.getSnapshot()[0].id)
+    await vi.waitFor(() => { expect(tabA.getSnapshot()[0]?.status).toBe('canceled') }, { timeout: 5000 })
+    await vi.waitFor(() => { expect(tabB.getSnapshot()[0]?.status).toBe('canceled') }, { timeout: 5000 })
+    expect(submits).toHaveLength(1)
+    tabA.dispose()
+    tabB.dispose()
+  })
+
+  it('hands a running job to another tab instead of submitting it again', async () => {
+    const held = new Set<string>()
+    const waiters: (() => void)[] = []
+    Object.defineProperty(navigator, 'locks', {
+      configurable: true,
+      value: {
+        async request(name: string, callback: (lock: { name: string }) => Promise<unknown>) {
+          while (held.has(name)) await new Promise<void>((resolve) => { waiters.push(resolve) })
+          held.add(name)
+          try { return await callback({ name }) } finally { held.delete(name); waiters.shift()?.() }
+        },
+      },
+    })
+    const submits: string[] = []
+    const polls: string[] = []
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input)
+      const json = (o: unknown) => new Response(JSON.stringify(o), { status: 200, headers: { 'Content-Type': 'application/json' } })
+      if (url === '/api/generate') { submits.push(url); return json({ requestId: 'job-handover' }) }
+      if (url === '/api/predictions/muapi/job-handover') {
+        polls.push(url)
+        return json(polls.length > 1 ? { status: 'completed', outputs: ['https://cdn/out.png'] } : { status: 'processing', outputs: [] })
+      }
+      if (url === '/api/outputs/save') return json({ saved: [{ key: 'muapi/2026/out.png', size: 1, contentType: 'image/png' }], errors: [] })
+      return json({})
+    }))
+
+    const { QueueStore } = await import('../lib/queue')
+    // Storage says a job is already submitted and still running (the tab that
+    // submitted it was closed).
+    localStorage.setItem('studio.queue.v1', JSON.stringify([{
+      id: 'q_handover', sourceUrl: 'https://cdn/src.png', status: 'running', stageIndex: 0, completedStages: 0,
+      stageOutputs: [], requestId: 'job-handover',
+      stages: [{ provider: 'muapi', modelId: 'up-a', modelName: 'Up A', inputParam: 'image_url', params: {} }],
+    }]))
+    const tab = new QueueStore({ isolated: true })
+    tab.resume()
+    await vi.waitFor(() => { expect(tab.getSnapshot()[0]?.status).toBe('done') }, { timeout: 5000 })
+    expect(submits).toHaveLength(0)
+    expect(polls.length).toBeGreaterThan(0)
+    expect(tab.getSnapshot()[0].finalUrl).toBe('https://cdn/out.png')
+    tab.dispose()
   })
 })

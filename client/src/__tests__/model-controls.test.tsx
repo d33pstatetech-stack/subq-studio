@@ -53,7 +53,7 @@ describe('model controls', () => {
 
   it('shows the default variant and submits only listed, typed choices', () => {
     const onChange = vi.fn()
-    act(() => root.render(<ParamForm schema={FLUX} params={FLUX.defaults} onChange={onChange} provider="replicate" />))
+    act(() => root.render(<ParamForm schema={FLUX} params={FLUX.defaults} onChange={onChange} />))
     const [variant, count] = container.querySelectorAll('select')
     expect(variant.value).toBe('dev')
     expect([...variant.options].map((o) => o.value)).toEqual(['', 'dev', 'schnell'])
@@ -80,7 +80,7 @@ describe('model controls', () => {
       frames: { type: 'integer', min: 1 },
       speed: { type: 'number', min: 0, multipleOf: 0.25 },
     }, defaults: {} }
-    act(() => root.render(<ParamForm schema={schema} params={{ guidance: 3.25, frames: 8, speed: 1 }} onChange={vi.fn()} provider="replicate" />))
+    act(() => root.render(<ParamForm schema={schema} params={{ guidance: 3.25, frames: 8, speed: 1 }} onChange={vi.fn()} />))
     act(() => container.querySelector<HTMLButtonElement>('button[aria-expanded="false"]')!.click())
     const [guidance, frames, speed] = container.querySelectorAll<HTMLInputElement>('input[type="number"]')
     guidance.stepUp()

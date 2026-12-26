@@ -125,6 +125,30 @@ export function createR2() {
       return new FakeR2Object(e, bytes);
     },
     async delete(key) { store.delete(key); },
+    /** The multipart surface `putStream` uses for an unknown-length or oversized body. */
+    async createMultipartUpload(key, opts = {}) {
+      const parts = new Map();
+      return {
+        key,
+        async uploadPart(partNumber, value) {
+          const bytes = await toBytes(value);
+          if (!bytes.byteLength) throw new Error('an R2 part must not be empty');
+          parts.set(partNumber, new Uint8Array(bytes));
+          return { partNumber, etag: `"${partNumber}-${bytes.byteLength}"` };
+        },
+        async complete(list) {
+          const ordered = list.map((p) => parts.get(p.partNumber));
+          if (ordered.some((p) => !p)) throw new Error('complete() referenced a part that was never uploaded');
+          const total = ordered.reduce((n, bytes) => n + bytes.byteLength, 0);
+          const body = new Uint8Array(total);
+          let offset = 0;
+          for (const bytes of ordered) { body.set(bytes, offset); offset += bytes.byteLength; }
+          store.set(key, { key, size: total, body, httpMetadata: opts.httpMetadata || {}, uploaded: new Date() });
+          return { key, size: total };
+        },
+        async abort() { parts.clear(); },
+      };
+    },
     async list({ prefix = '', delimiter, cursor, limit = 1000 } = {}) {
       const keys = [...store.keys()].filter((k) => k.startsWith(prefix)).sort();
       const start = cursor ? Number(cursor) : 0;

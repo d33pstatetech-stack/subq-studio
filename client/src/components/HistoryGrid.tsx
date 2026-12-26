@@ -67,12 +67,15 @@ export function outputsOf(run: Run): RunOutput[] {
 
 const modelName = (model: string) => model.split('/').pop() || model
 
-export default function HistoryGrid({ runs, loading, onChanged, emptyAction, onRerun, onUpscale }: {
+export default function HistoryGrid({ runs, loading, onChanged, emptyAction, emptyTitle, emptyDescription, onRerun, onUpscale }: {
   runs: Run[]
   loading?: boolean
   /** Reload the list (the page keeps its current window size). */
   onChanged: () => void
   emptyAction?: ReactNode
+  /** Copy for the empty state; the page supplies it when filters are active. */
+  emptyTitle?: string
+  emptyDescription?: string
   onRerun?: (run: Run) => void
   onUpscale?: (url: string) => void
 }) {
@@ -169,8 +172,8 @@ export default function HistoryGrid({ runs, loading, onChanged, emptyAction, onR
   }
   if (!runs.length) {
     return (
-      <EmptyState icon="clock" title="No runs yet" action={emptyAction}>
-        Every generation is logged here with its prompt, rating and archived outputs.
+      <EmptyState icon="clock" title={emptyTitle ?? 'No runs yet'} action={emptyAction}>
+        {emptyDescription ?? 'Every generation is logged here with its prompt, rating and archived outputs.'}
       </EmptyState>
     )
   }
@@ -224,7 +227,7 @@ export default function HistoryGrid({ runs, loading, onChanged, emptyAction, onR
       <Modal open={!!detail} onClose={() => setDetailId(null)} title={detail ? modelName(detail.model) : ''} wide
         footer={detail ? (
           <>
-            <span className="mr-auto min-w-0 truncate text-micro text-t3">{detail.provider} · {detail.model}</span>
+            <span className="mr-auto min-w-0 flex-1 break-all text-micro text-t3">{detail.provider} · {detail.model}</span>
             <Button variant="ghost" onClick={() => setDetailId(null)}>Close</Button>
             {onRerun ? (
               <Button variant="secondary" onClick={() => { onRerun(detail); setDetailId(null) }}>
@@ -311,10 +314,10 @@ export default function HistoryGrid({ runs, loading, onChanged, emptyAction, onR
               <dt className="text-t3">Created</dt>
               <dd className="text-t2">{detail.created_at} · {fmtRelative(detail.created_at)}</dd>
               <dt className="text-t3">Job id</dt>
-              <dd className="truncate font-mono text-t2">{detail.external_job_id || '—'}</dd>
+              <dd className="break-all font-mono text-t2">{detail.external_job_id || '—'}</dd>
               <dt className="text-t3">Model</dt>
-              <dd className="truncate font-mono text-t2">{detail.model}</dd>
-              {detail.cost_hint ? (<><dt className="text-t3">Cost</dt><dd className="truncate font-mono text-t2">{detail.cost_hint}</dd></>) : null}
+              <dd className="break-all font-mono text-t2">{detail.model}</dd>
+              {detail.cost_hint ? (<><dt className="text-t3">Cost</dt><dd className="break-all font-mono text-t2">{detail.cost_hint}</dd></>) : null}
             </dl>
 
             <div className="flex items-center gap-2 border-t border-line pt-3">

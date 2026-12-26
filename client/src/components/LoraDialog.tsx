@@ -12,15 +12,18 @@ const TIER_UI = {
   no: { label: 'Unlikely', tone: 'crit', icon: 'x' },
 } as const
 
-export default function LoraDialog({ open, onClose, model, onInsert }: {
+export default function LoraDialog({ open, onClose, model, loraParam, onInsert }: {
   open: boolean
   onClose: () => void
   model: Model | null
+  /** The model's LoRA parameter, when it declares one. */
+  loraParam?: string | null
   onInsert: (value: string, entry: Lora) => void
 }) {
   const { toast } = useToast()
   const confirm = useConfirm()
   const [library, setLibrary] = useState<Lora[]>([])
+  const [verified, setVerified] = useState<{ lora_id: string; model_id: string; app: string }[]>([])
   const [loading, setLoading] = useState(false)
   const [q, setQ] = useState('')
   const [tab, setTab] = useState<'library' | 'custom' | 'add'>('library')
@@ -45,6 +48,7 @@ export default function LoraDialog({ open, onClose, model, onInsert }: {
     try {
       const [lib, cus, verifs] = await Promise.all([fetchLibrary(), fetchCustomLoras(), fetchVerifications().catch(() => ({ verifications: [] }))])
       setCentralVerified(providerVerifiedPairs(verifs.verifications as any, app))
+      setVerified((verifs.verifications as any) || [])
       const merged: Lora[] = [
         ...(lib.loras || []).map((l) => ({ ...l, custom: false })),
         ...(cus.loras || []).map((l) => ({ ...l, custom: true })),
@@ -77,6 +81,11 @@ export default function LoraDialog({ open, onClose, model, onInsert }: {
         return rank(a.tier) - rank(b.tier) || a.l.name.localeCompare(b.l.name)
       })
   }, [library, q, nsfw, showAll, model, app, tab])
+
+  /** The models this adapter has really run on, for the row's link line. */
+  const provenOn = (l: Lora) => [...new Set(verified
+    .filter((v) => normName(v.lora_id) === normName(l.id) || normName(v.lora_id) === normName(l.repo || ''))
+    .map((v) => v.model_id))]
 
   async function doResolve() {
     if (!url.trim()) return
@@ -166,13 +175,27 @@ export default function LoraDialog({ open, onClose, model, onInsert }: {
     <>
     <Modal open={open} onClose={onClose} title="LoRA library" wide
       footer={selected ? <>
-        <span className="mr-auto min-w-0 truncate text-micro text-t3">{selected.name}</span>
+        <span className="mr-auto min-w-0 flex-1 wrap-anywhere text-micro text-t3">{selected.name}</span>
         <Button variant="ghost" onClick={() => setSelected(null)}>Back</Button>
         <Button variant="primary" onClick={() => insert(selected)}><Icon name="plus" size={14} /> Add to model</Button>
       </> : undefined}>
       <div className="flex flex-col gap-3">
+        {/* The link this dialog is part of: which model, and where the adapter will be written. */}
+        {model ? (
+          <div className="rounded-xl border border-line bg-s2 p-2.5">
+            <p className="flex flex-wrap items-center gap-1.5 text-micro text-t3">
+              Adapting <ProviderBadge provider={app} className="!py-0" />
+            </p>
+            <p className="wrap-anywhere text-fine font-semibold text-t1">{model.name}</p>
+            {loraParam ? (
+              <p className="text-micro text-t2">A chosen adapter is written to the model’s <code className="font-mono text-t1">{loraParam}</code> input.</p>
+            ) : (
+              <p className="text-micro text-warn">This model declares no LoRA input, so a chosen reference is appended to the prompt instead of a parameter.</p>
+            )}
+          </div>
+        ) : null}
         <div className="flex flex-wrap items-center gap-2">
-          <Segmented value={tab} onChange={setTab} options={[
+          <Segmented value={tab} onChange={setTab} label="LoRA sources" options={[
             { value: 'library', label: 'Library', icon: 'palette' },
             { value: 'custom', label: 'Mine', icon: 'star' },
             { value: 'add', label: 'Add from URL', icon: 'link' },
@@ -207,7 +230,7 @@ export default function LoraDialog({ open, onClose, model, onInsert }: {
                   {resolved.candidates.map((c, i) => (
                     <label key={c.file} className={cn('flex cursor-pointer items-center gap-2 rounded-lg border px-2.5 py-2 text-micro', candidate === i ? 'border-accent/50 bg-accent/10' : 'border-line hover:bg-s3')}>
                       <input type="radio" name="candidate" checked={candidate === i} onChange={() => setCandidate(i)} className="accent-accent" />
-                      <span className="min-w-0 flex-1 truncate font-mono text-t2">{c.file}</span>
+                      <span className="min-w-0 flex-1 wrap-anywhere font-mono text-t2">{c.file}</span>
                       {c.recommended ? <Badge tone="pass">recommended</Badge> : null}
                     </label>
                   ))}
@@ -230,25 +253,33 @@ export default function LoraDialog({ open, onClose, model, onInsert }: {
             <div className="flex flex-wrap items-center gap-3">
               <label className="flex items-center gap-1.5 text-micro text-t3"><input type="checkbox" checked={nsfw} onChange={(e) => setNsfw(e.target.checked)} className="accent-accent" /> Show NSFW</label>
               <label className="flex items-center gap-1.5 text-micro text-t3"><input type="checkbox" checked={showAll} onChange={(e) => setShowAll(e.target.checked)} className="accent-accent" /> Show incompatible</label>
-              <span className="ml-auto inline-flex items-center gap-1.5 text-micro text-t3">adapting for <ProviderBadge provider={app} /></span>
             </div>
+            <p className="text-micro text-t3">
+              <span className="text-pass">Verified</span>: a finished run used this adapter with this model.{' '}
+              <span className="text-warn">Likely</span>: same base family and pipeline.{' '}
+              <span className="text-crit">Unlikely</span>: another family, or a version gap.
+            </p>
             <div className="flex max-h-[46dvh] flex-col gap-1 overflow-y-auto pr-1">
               {rows.map(({ l, tier }) => {
                 const t = tier ? TIER_UI[tier] : null
+                const proven = provenOn(l)
+                const intended = String(l[`${app}_model` as 'muapi_model'] || '').trim()
                 return (
                   <div key={l.id + String(l.customId || '')}
-                    className={cn('flex items-center gap-2 rounded-lg border px-2.5 py-2', selected?.id === l.id ? 'border-accent/50 bg-accent/10' : 'border-line hover:bg-s2')}>
-                    <button className="flex min-w-0 flex-1 items-center gap-2 text-left" onClick={() => setSelected(l)}>
+                    className={cn('flex items-start gap-2 rounded-lg border px-2.5 py-2', selected?.id === l.id ? 'border-accent/50 bg-accent/10' : 'border-line hover:bg-s2')}>
+                    <button type="button" aria-pressed={selected?.id === l.id} className="flex min-w-0 flex-1 items-start gap-2 text-left" onClick={() => setSelected(l)}>
                       <span className="min-w-0">
-                        <span className="flex items-center gap-1.5">
-                          <span className="truncate text-fine font-semibold text-t1">{l.name}</span>
+                        <span className="flex flex-wrap items-center gap-1.5">
+                          <span className="wrap-anywhere text-fine font-semibold text-t1">{l.name}</span>
                           {l.nsfw ? <Badge tone="crit" className="!px-1 !py-0">NSFW</Badge> : null}
                           {l.custom ? <Badge tone="accent" className="!px-1 !py-0">custom</Badge> : null}
                         </span>
-                        <span className="mt-0.5 flex items-center gap-1.5 text-micro text-t3">
-                          <span className="truncate">{l.base_model || 'unstamped'}</span>
+                        <span className="mt-0.5 flex flex-wrap items-center gap-1.5 text-micro text-t3">
+                          <span className="wrap-anywhere">{l.base_model || 'unstamped'}</span>
                           {t ? <Badge tone={t.tone} className="shrink-0"><Icon name={t.icon} size={10} /> {t.label}</Badge> : null}
                         </span>
+                        {proven.length ? <span className="mt-0.5 block wrap-anywhere text-micro text-t3">ran on {proven.join(', ')}</span> : null}
+                        {intended && intended !== model?.id && !proven.includes(intended) ? <span className="mt-0.5 block wrap-anywhere text-micro text-t3">meant for {intended}</span> : null}
                       </span>
                     </button>
                     {l.custom ? (
